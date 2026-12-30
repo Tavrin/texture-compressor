@@ -26,7 +26,7 @@ Use Rust 1.98 or later. `PreserveZeroAlpha`, `PreserveAlphaTest` and
 
 ```toml
 [dependencies]
-texture-compressor = "0.2.5"
+texture-compressor = "0.2.6"
 ```
 
 To try this checkout from a neighbouring project, use
