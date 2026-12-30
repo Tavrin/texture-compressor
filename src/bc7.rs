@@ -1037,6 +1037,25 @@ pub(crate) fn hdr_distances(src: &[[[f64; 8]; 16]; 3]) -> [[[f64; 16]; 16]; 8] {
 #[path = "../tests/bc7_decoder.rs"]
 mod independent_decoder;
 
+#[cfg(all(feature = "simd", feature = "std", target_arch = "x86_64"))]
+pub(crate) use fast::simd::byte_lookup;
+
+// Shared byte reduction lives with the existing checked SIMD kernels.
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+pub(crate) use fast::simd::byte_bounds;
+
+#[cfg(all(feature = "simd", feature = "std", target_arch = "x86_64"))]
+pub(crate) use fast::simd::byte_search;
+
+#[cfg(all(feature = "simd", feature = "std", target_arch = "x86_64"))]
+pub(crate) use fast::simd::range_channel;
+
+#[cfg(all(feature = "simd", feature = "std", target_arch = "x86_64"))]
+pub(crate) use fast::simd::range_encoder;
+
+#[cfg(all(feature = "simd", feature = "std", target_arch = "x86_64"))]
+pub(crate) use fast::simd::range_encoder_sse41;
+
 #[cfg(test)]
 mod partition_tests {
     use super::*;
@@ -1468,22 +1487,3 @@ mod rank_u32_edge_tests {
         }
     }
 }
-
-#[cfg(all(feature = "simd", feature = "std", target_arch = "x86_64"))]
-pub(crate) use fast::simd::byte_lookup;
-
-// Shared byte reduction lives with the existing checked SIMD kernels.
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
-pub(crate) use fast::simd::byte_bounds;
-
-#[cfg(all(feature = "simd", feature = "std", target_arch = "x86_64"))]
-pub(crate) use fast::simd::byte_search;
-
-#[cfg(all(feature = "simd", feature = "std", target_arch = "x86_64"))]
-pub(crate) use fast::simd::range_channel;
-
-#[cfg(all(feature = "simd", feature = "std", target_arch = "x86_64"))]
-pub(crate) use fast::simd::range_encoder;
-
-#[cfg(all(feature = "simd", feature = "std", target_arch = "x86_64"))]
-pub(crate) use fast::simd::range_encoder_sse41;

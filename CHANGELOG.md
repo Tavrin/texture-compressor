@@ -10,9 +10,10 @@
   `AlphaPolicy::PreserveAlphaTest { threshold }`. Use `AlphaCoverage` to
   adjust the passing count of caller-filtered RGBA8 mip levels. The
   `bc7_mips` example measures coverage and decision changes separately.
-  Quality considers alpha error at cutoff crossings inside a block while
-  keeping each decoded texel on the correct side. Filtered samples can
-  still cross the cutoff more often than with the default policy.
+  Quality refines alpha at cutoff crossings inside a block. It can
+  switch between selectors with identical decoded RGB while keeping
+  the exact texel mask. Filtered samples can still cross the cutoff
+  more often than with the default policy.
   Existing settings keep their previous behavior.
 - BC7 now supports `Settings::with_alpha(AlphaPolicy::PreserveZeroAlpha)` at
   all three effort levels. Zero-alpha texels decode with exactly zero alpha.

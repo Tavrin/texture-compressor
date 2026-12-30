@@ -167,10 +167,11 @@ shapes, other cutoffs and filtered GPU samples can still change.
 Opaque blocks keep the ordinary BC7 bytes. Balanced keeps its ordinary
 result when it satisfies the mask. For a nonzero threshold, Quality
 also refines alpha endpoints in modes 4, 5 and 6 on blocks spanning
-the cutoff. This pass keeps the chosen RGB and selector bits, preserves
-the exact texel mask and rejects any increase in the block's squared
-alpha error. It favours fits that keep the cutoff in the same place
-between adjacent texels. The search sees one block at one mip level.
+the cutoff. It can change a selector only when the decoded RGB stays
+identical. This pass preserves the exact texel mask and rejects any
+increase in the block's squared alpha error. It favours fits that
+keep the cutoff in the same place between adjacent texels. The search
+sees one block at one mip level.
 Bilinear or trilinear sampling can still change more cutoff decisions
 than the default on some textures. Check your material at its intended
 viewing distances.

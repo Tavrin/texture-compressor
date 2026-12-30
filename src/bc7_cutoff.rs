@@ -1,6 +1,6 @@
 //! BC7 Quality refinement for an inclusive alpha test.
 //!
-//! Keep RGB and selectors fixed. A crossing can move even when both texels
+//! Keep decoded RGB fixed. A crossing can move even when both texels
 //! decode on the correct side, so include the error at the source crossing
 //! on each horizontal and vertical edge inside this independent block.
 use super::*;
@@ -97,6 +97,51 @@ pub(super) fn polish(
     }
     let edges = Edges::new(&src, threshold);
     let mut best = edges.score(&error, limit);
+    ep = refine_endpoints(ep, precision, |trial| {
+        let Some((error, sse)) = evaluate(trial, limit) else {
+            return false;
+        };
+        let score = edges.score(&error, sse);
+        if score >= best {
+            return false;
+        }
+        best = score;
+        true
+    });
+
+    // Try the same endpoint search with free choices among selectors that
+    // give exactly the same decoded RGB. Start at the fixed-selector winner.
+    if best != 0 {
+        let allowed = selector_masks(fit, channel, precision, levels);
+        if allowed.iter().any(|mask| !mask.is_power_of_two()) {
+            let mut improves = |trial| {
+                let Some((idx, error, sse)) =
+                    reassign(&src, threshold, trial, levels, &allowed, limit)
+                else {
+                    return false;
+                };
+                let score = edges.score(&error, sse);
+                if score >= best {
+                    return false;
+                }
+                best = score;
+                fit.idx = idx;
+                true
+            };
+            improves(ep);
+            ep = refine_endpoints(ep, precision, improves);
+        }
+    }
+    for (p, value) in fit.d.iter_mut().zip(ep) {
+        p[channel] = value;
+    }
+}
+
+fn refine_endpoints(
+    mut ep: [i32; 2],
+    precision: Prec,
+    mut improves: impl FnMut([i32; 2]) -> bool,
+) -> [i32; 2] {
     // Work in stored code units. Mode 6 shares each endpoint's p-bit
     // with RGB, so only even changes to its eight-bit code are legal.
     let stride = if precision.pbit == PBit::None { 1 } else { 2 };
@@ -111,19 +156,100 @@ pub(super) fn polish(
                 }
                 let mut trial = ep;
                 trial[end] = expand(next as u32, bits) as i32;
-                if let Some((error, sse)) = evaluate(trial, limit) {
-                    let score = edges.score(&error, sse);
-                    if score < best {
-                        best = score;
-                        ep = trial;
-                    }
+                if improves(trial) {
+                    ep = trial;
                 }
             }
         }
     }
-    for (p, value) in fit.d.iter_mut().zip(ep) {
-        p[channel] = value;
+    ep
+}
+
+// Entries sharing all decoded colour channels form contiguous runs.
+// The alpha stream of unrotated modes 4 and 5 has no shared channels.
+fn selector_masks(fit: &Fit, channel: usize, precision: Prec, levels: &Levels) -> [u16; 16] {
+    if channel == 3 && precision.pbit == PBit::None {
+        return [u16::MAX; 16];
     }
+    let mut runs = [0u16; 16];
+    let mut start = 0;
+    let mut last = [0; 3];
+    for (j, &w) in levels.w.iter().enumerate() {
+        let rgb = core::array::from_fn(|c| {
+            if c == channel {
+                0
+            } else {
+                ((64 - w) * fit.d[0][c] + w * fit.d[1][c] + 32) >> 6
+            }
+        });
+        if j != 0 && rgb != last {
+            runs[start..j].fill(((1u32 << j) - (1u32 << start)) as u16);
+            start = j;
+        }
+        last = rgb;
+    }
+    let n = levels.w.len();
+    runs[start..n].fill(((1u32 << n) - (1u32 << start)) as u16);
+    fit.idx.map(|i| runs[usize::from(i)])
+}
+
+fn reassign(
+    src: &[u8; 16],
+    threshold: u8,
+    ep: [i32; 2],
+    levels: &Levels,
+    allowed: &[u16; 16],
+    limit: u32,
+) -> Option<([u8; 16], [i32; 16], u32)> {
+    let mut palette = [0u8; 16];
+    let mut legal = [0u16; 3];
+    for (j, &w) in levels.w.iter().enumerate() {
+        let a = (ep[0] + ((w * (ep[1] - ep[0]) + 32) >> 6)) as u8;
+        palette[j] = a;
+        if a == 0 {
+            legal[0] |= 1 << j;
+        }
+        legal[1 + usize::from(a >= threshold)] |= 1 << j;
+    }
+    let mut idx = [0u8; 16];
+    let mut error = [0; 16];
+    let mut sse = 0;
+    for i in 0..16 {
+        let a = src[i];
+        let class = if a == 0 {
+            0
+        } else {
+            1 + usize::from(a >= threshold)
+        };
+        let mut mask = allowed[i] & legal[class];
+        if mask == 0 {
+            return None;
+        }
+        let mut j = mask.trailing_zeros() as usize;
+        let mut best = palette[j].abs_diff(a);
+        mask &= mask - 1;
+        // Palette alpha is monotonic in selector order. Stop after the
+        // first increase in error and keep the lower selector on ties.
+        while mask != 0 && best != 0 {
+            let next = mask.trailing_zeros() as usize;
+            let e = palette[next].abs_diff(a);
+            if e > best {
+                break;
+            }
+            if e < best {
+                j = next;
+                best = e;
+            }
+            mask &= mask - 1;
+        }
+        idx[i] = j as u8;
+        error[i] = i32::from(palette[j]) - i32::from(a);
+        sse += u32::from(best).pow(2);
+        if sse > limit {
+            return None;
+        }
+    }
+    Some((idx, error, sse))
 }
 
 #[cfg(test)]
@@ -138,7 +264,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_selector_polish_preserves_colour_and_both_sides_of_edges() {
+    fn polish_preserves_colour_and_both_sides_of_edges() {
         let fit = |last: u8, low: [i32; 4], high: [i32; 4]| Fit {
             d: [low, high],
             idx: core::array::from_fn(|i| if i % 2 == 0 { last } else { 0 }),
@@ -186,6 +312,30 @@ mod tests {
                 assert_eq!(&baseline[i][..3], &result[i][..3]);
                 assert_eq!(result[i][3], px[i][3]);
             }
+        }
+    }
+
+    #[test]
+    fn equal_colour_selectors_can_recover_distinct_alpha_values() {
+        // With identical selectors, the two middle texels cannot reproduce
+        // their source alphas. Each has a neighbour in the palette with
+        // the same RGB and a closer alpha.
+        let candidate = Cand::Six(Fit {
+            d: [[0; 4], [1, 1, 1, 255]],
+            idx: core::array::from_fn(|i| [0, 0, 15, 15][i % 4]),
+            err: 0,
+        });
+        let px = core::array::from_fn(|i| [0, 0, 0, [0, 16, 239, 255][i % 4]]);
+        let before = decode(candidate.pack_cutout(&px, 128, false));
+        let after = decode(candidate.pack_cutout(&px, 128, true));
+        assert_eq!(before[0], before[1]);
+        assert_eq!(before[2], before[3]);
+        assert!(after[0][3] < after[1][3]);
+        assert!(after[2][3] < after[3][3]);
+        for i in 0..16 {
+            assert_eq!(&after[i][..3], &before[i][..3]);
+            assert!(alpha_matches(px[i][3], after[i][3], 128));
+            assert!(px[i][3].abs_diff(after[i][3]) <= px[i][3].abs_diff(before[i][3]));
         }
     }
 

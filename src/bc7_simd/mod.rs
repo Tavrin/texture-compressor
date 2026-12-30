@@ -397,290 +397,6 @@ fn detect() -> u8 {
     0
 }
 
-#[cfg(all(
-    test,
-    any(
-        target_arch = "x86",
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        all(target_arch = "wasm32", target_feature = "simd128")
-    )
-))]
-mod tests {
-    use super::*;
-    #[test]
-    fn hdr_distances_match_scalar_bits() {
-        let mut state = 17u32;
-        for trial in 0..32 {
-            let src = core::array::from_fn(|_| {
-                core::array::from_fn(|_| {
-                    core::array::from_fn(|_| {
-                        state ^= state << 13;
-                        state ^= state >> 17;
-                        state ^= state << 5;
-                        if trial == 0 {
-                            0.0
-                        } else {
-                            f64::from(state) / 1234567.0 - 1700.0
-                        }
-                    })
-                })
-            });
-            let scalar = crate::bc6h::distance_batch(&src);
-            let vector = hdr_distances(&src);
-            for (a, b) in scalar
-                .iter()
-                .flatten()
-                .flatten()
-                .zip(vector.iter().flatten().flatten())
-            {
-                assert_eq!(a.to_bits(), b.to_bits());
-            }
-        }
-    }
-    #[test]
-    fn opaque_batch_matches_scalar_at_every_projection() {
-        let low = [32, 127, 65, 255];
-        let high = [96, 127, 65, 255];
-        let directions = [[low, high], [high, low], [low, low], [high, high]];
-        let endpoints = core::array::from_fn(|l| directions[l % 4]);
-        // A red ramp with length 64 makes k exact. Include every midpoint,
-        // both sides of the clamped range, and a zero-length direction.
-        for base in [16, 32, 48, 64, 80, 96] {
-            let blocks = core::array::from_fn(|l| {
-                core::array::from_fn(|i| [base + i as u8, 127, 65 + l as u8, 255])
-            });
-            let backend = level();
-            for isa in [
-                backend,
-                if backend == 2 && sse41_detected() {
-                    1
-                } else {
-                    0
-                },
-            ] {
-                if isa == 0 {
-                    continue;
-                }
-                let fits = dispatch!(isa, select_batch, &blocks, &endpoints).unwrap();
-                for l in 0..if isa == 2 { 8 } else { 4 } {
-                    let reps = Reps::distinct(&blocks[l]);
-                    let mut idx = [0; 16];
-                    let error = select_scalar::<0, 3>(
-                        &blocks[l],
-                        &reps,
-                        &endpoints[l],
-                        &L4,
-                        &mut idx,
-                        u32::MAX,
-                    );
-                    assert_eq!((fits[l].err, fits[l].idx), (error, idx));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn kernels_match_scalar_order_and_cutoffs() {
-        let selected = level();
-        let levels: &[u8] = if selected == 2 && sse41_detected() {
-            &[1, 2]
-        } else {
-            core::slice::from_ref(&selected)
-        };
-        let mut rng = 7u32;
-        for trial in 0..96 {
-            let blocks = core::array::from_fn(|_| {
-                core::array::from_fn(|_| {
-                    core::array::from_fn(|_| {
-                        rng ^= rng << 13;
-                        rng ^= rng >> 17;
-                        rng ^= rng << 5;
-                        if trial == 0 {
-                            0
-                        } else if trial == 1 {
-                            255
-                        } else if trial % 3 == 2 {
-                            // Few distinct colours: duplicate representatives.
-                            rng as u8 & 0x80
-                        } else {
-                            rng as u8
-                        }
-                    })
-                })
-            });
-            for &backend in levels {
-                if backend == 0 {
-                    continue;
-                }
-                let targets = dispatch!(backend, axis, &blocks).unwrap();
-                let seeds = dispatch!(backend, seed, &blocks).unwrap();
-                for l in 0..if backend == 2 { 8 } else { 4 } {
-                    let expected =
-                        fit::<0, 3>(&blocks[l], &Reps::distinct(&blocks[l]), P6, &L4, 1, 0, true);
-                    assert_eq!(seeds[l].err, expected.err);
-                    assert_eq!(seeds[l].d, expected.d);
-                    assert_eq!(seeds[l].idx, expected.idx);
-                }
-
-                for l in 0..if backend == 2 { 8 } else { 4 } {
-                    let reps = Reps::distinct(&blocks[l]);
-                    assert_eq!(targets[l], axis_targets::<0, 3>(&blocks[l], &reps));
-                }
-                for px in &blocks {
-                    let reps =
-                        Reps::distinct(px).masked(if trial % 2 == 0 { 0xffff } else { 0x5317 });
-                    for d in pairs(px) {
-                        for lv in [&L2, &L3, &L4] {
-                            for limit in [0, 1, 257, 100000, u32::MAX] {
-                                let mut scalar = [91; 16];
-                                let mut vector = scalar;
-                                let a =
-                                    select_scalar::<0, 4>(px, &reps, &d, lv, &mut scalar, limit);
-                                let b = dispatch!(
-                                    backend,
-                                    select::<C0, C1>,
-                                    px,
-                                    &reps,
-                                    &d,
-                                    lv,
-                                    &mut vector,
-                                    limit,
-                                    None
-                                );
-                                // The generic arguments are constants bound
-                                // locally to keep the shared dispatch macro simple.
-                                assert_eq!(Some(a), b);
-                                assert_eq!(scalar, vector);
-                                let mut scalar = [91; 16];
-                                let mut vector = scalar;
-                                let a =
-                                    select_scalar::<0, 3>(px, &reps, &d, lv, &mut scalar, limit);
-                                let b = dispatch!(
-                                    backend,
-                                    select::<C0, CH>,
-                                    px,
-                                    &reps,
-                                    &d,
-                                    lv,
-                                    &mut vector,
-                                    limit,
-                                    None
-                                );
-                                assert_eq!(Some(a), b);
-                                assert_eq!(scalar, vector);
-                            }
-                        }
-                    }
-                    // Least-squares sums equal their scalar loop.
-                    for (slot, lv) in [&L2, &L3, &L4].into_iter().enumerate() {
-                        let idx: [u8; 16] =
-                            core::array::from_fn(|i| ((i * 7 + trial) % lv.w.len()) as u8);
-                        let s = dispatch!(
-                            backend,
-                            ls_sums::<C0, CH>,
-                            px,
-                            &reps,
-                            &idx,
-                            &WEIGHT_BYTES[slot]
-                        )
-                        .unwrap();
-                        let (mut aa, mut ab, mut bb) = (0, 0, 0);
-                        let (mut ax, mut bx) = ([0i32; 4], [0i32; 4]);
-                        for (i, n) in reps.iter() {
-                            let b = lv.w[usize::from(idx[i])];
-                            let a = 64 - b;
-                            aa += a * a * n;
-                            ab += a * b * n;
-                            bb += b * b * n;
-                            for c in 0..3 {
-                                ax[c] += a * i32::from(px[i][c]) * n;
-                                bx[c] += b * i32::from(px[i][c]) * n;
-                            }
-                        }
-                        assert_eq!((s.aa, s.ab, s.bb, s.ax, s.bx), (aa, ab, bb, ax, bx));
-                    }
-                }
-                // Also compare the exhaustive unit-weight specialization
-                // against scalar prefixes, including cutoffs inside a batch.
-                for (i, px) in blocks.iter().chain(&blocks[..1]).enumerate() {
-                    let mut reps = objective::Reps::distinct(px);
-                    let weights = [0, 1, 2, 4];
-                    let mut o = objective::Objective {
-                        visible: 0x57a3 ^ (trial as u16).wrapping_mul(0x1111),
-                        alpha: (trial % 4) as u8,
-                        alpha_weight: weights[trial % 4],
-                        colour_weight: weights[(trial / 4) % 3 + 1],
-                    };
-                    if i == blocks.len() {
-                        o.visible = u16::MAX;
-                        o.alpha_weight = 1;
-                        o.colour_weight = 1;
-                    }
-                    reps.objective = Some(o);
-                    for d in pairs(px) {
-                        for lv in [&L2, &L3, &L4] {
-                            for limit in [0, 1, 1000, u32::MAX] {
-                                let mut scalar = [91; 16];
-                                let mut vector = scalar;
-                                let a = objective::select_scalar::<0, 4>(
-                                    px,
-                                    &reps,
-                                    &d,
-                                    lv,
-                                    &mut scalar,
-                                    limit,
-                                );
-                                let b = dispatch!(
-                                    backend,
-                                    select::<C0, C1>,
-                                    px,
-                                    &reps,
-                                    &d,
-                                    lv,
-                                    &mut vector,
-                                    limit,
-                                    Some(o)
-                                );
-                                assert_eq!(Some(a), b);
-                                assert_eq!(scalar, vector);
-                            }
-                        }
-                    }
-                }
-                let moments = blocks.map(|px| {
-                    let rows = moment_rows::<3>(&px);
-                    let mut m = Moments::default();
-                    for row in rows {
-                        for k in 0..10 {
-                            m.m[k] += row[15].m[k];
-                        }
-                    }
-                    m
-                });
-                let estimates = dispatch!(backend, estimates::<CH>, &moments).unwrap();
-                for l in 0..if backend == 2 { 8 } else { 4 } {
-                    let expected = subset_estimate::<3>(&moments[l]);
-                    assert_eq!(estimates[l].0.to_bits(), expected.0.to_bits());
-                    assert_eq!(estimates[l].1.to_bits(), expected.1.to_bits());
-                }
-            }
-        }
-    }
-    // A fixed pair, a pair drawn from the block, and a zero-length pair.
-    fn pairs(px: &Block) -> [Pair; 3] {
-        let pixel = |i: usize| px[i].map(i32::from);
-        [
-            [[0, 31, 127, 255], [255, 77, 11, 0]],
-            [pixel(3), pixel(9)],
-            [pixel(5), pixel(5)],
-        ]
-    }
-    const C0: usize = 0;
-    const C1: usize = 4;
-    const CH: usize = 3;
-}
-
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 #[inline]
 pub(crate) fn byte_lookup(values: &[u8; 16], min: u8, table: &[u8; 8]) -> Option<[u8; 16]> {
@@ -1023,4 +739,288 @@ impl Sse41RangeEncoder {
         // SAFETY: private construction establishes both SSSE3 and SSE4.1.
         unsafe { peak_row_sse41::<CHANNELS>(data, rows, blocks, dst) }
     }
+}
+
+#[cfg(all(
+    test,
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )
+))]
+mod tests {
+    use super::*;
+    #[test]
+    fn hdr_distances_match_scalar_bits() {
+        let mut state = 17u32;
+        for trial in 0..32 {
+            let src = core::array::from_fn(|_| {
+                core::array::from_fn(|_| {
+                    core::array::from_fn(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 17;
+                        state ^= state << 5;
+                        if trial == 0 {
+                            0.0
+                        } else {
+                            f64::from(state) / 1234567.0 - 1700.0
+                        }
+                    })
+                })
+            });
+            let scalar = crate::bc6h::distance_batch(&src);
+            let vector = hdr_distances(&src);
+            for (a, b) in scalar
+                .iter()
+                .flatten()
+                .flatten()
+                .zip(vector.iter().flatten().flatten())
+            {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
+    #[test]
+    fn opaque_batch_matches_scalar_at_every_projection() {
+        let low = [32, 127, 65, 255];
+        let high = [96, 127, 65, 255];
+        let directions = [[low, high], [high, low], [low, low], [high, high]];
+        let endpoints = core::array::from_fn(|l| directions[l % 4]);
+        // A red ramp with length 64 makes k exact. Include every midpoint,
+        // both sides of the clamped range, and a zero-length direction.
+        for base in [16, 32, 48, 64, 80, 96] {
+            let blocks = core::array::from_fn(|l| {
+                core::array::from_fn(|i| [base + i as u8, 127, 65 + l as u8, 255])
+            });
+            let backend = level();
+            for isa in [
+                backend,
+                if backend == 2 && sse41_detected() {
+                    1
+                } else {
+                    0
+                },
+            ] {
+                if isa == 0 {
+                    continue;
+                }
+                let fits = dispatch!(isa, select_batch, &blocks, &endpoints).unwrap();
+                for l in 0..if isa == 2 { 8 } else { 4 } {
+                    let reps = Reps::distinct(&blocks[l]);
+                    let mut idx = [0; 16];
+                    let error = select_scalar::<0, 3>(
+                        &blocks[l],
+                        &reps,
+                        &endpoints[l],
+                        &L4,
+                        &mut idx,
+                        u32::MAX,
+                    );
+                    assert_eq!((fits[l].err, fits[l].idx), (error, idx));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn kernels_match_scalar_order_and_cutoffs() {
+        let selected = level();
+        let levels: &[u8] = if selected == 2 && sse41_detected() {
+            &[1, 2]
+        } else {
+            core::slice::from_ref(&selected)
+        };
+        let mut rng = 7u32;
+        for trial in 0..96 {
+            let blocks = core::array::from_fn(|_| {
+                core::array::from_fn(|_| {
+                    core::array::from_fn(|_| {
+                        rng ^= rng << 13;
+                        rng ^= rng >> 17;
+                        rng ^= rng << 5;
+                        if trial == 0 {
+                            0
+                        } else if trial == 1 {
+                            255
+                        } else if trial % 3 == 2 {
+                            // Few distinct colours: duplicate representatives.
+                            rng as u8 & 0x80
+                        } else {
+                            rng as u8
+                        }
+                    })
+                })
+            });
+            for &backend in levels {
+                if backend == 0 {
+                    continue;
+                }
+                let targets = dispatch!(backend, axis, &blocks).unwrap();
+                let seeds = dispatch!(backend, seed, &blocks).unwrap();
+                for l in 0..if backend == 2 { 8 } else { 4 } {
+                    let expected =
+                        fit::<0, 3>(&blocks[l], &Reps::distinct(&blocks[l]), P6, &L4, 1, 0, true);
+                    assert_eq!(seeds[l].err, expected.err);
+                    assert_eq!(seeds[l].d, expected.d);
+                    assert_eq!(seeds[l].idx, expected.idx);
+                }
+
+                for l in 0..if backend == 2 { 8 } else { 4 } {
+                    let reps = Reps::distinct(&blocks[l]);
+                    assert_eq!(targets[l], axis_targets::<0, 3>(&blocks[l], &reps));
+                }
+                for px in &blocks {
+                    let reps =
+                        Reps::distinct(px).masked(if trial % 2 == 0 { 0xffff } else { 0x5317 });
+                    for d in pairs(px) {
+                        for lv in [&L2, &L3, &L4] {
+                            for limit in [0, 1, 257, 100000, u32::MAX] {
+                                let mut scalar = [91; 16];
+                                let mut vector = scalar;
+                                let a =
+                                    select_scalar::<0, 4>(px, &reps, &d, lv, &mut scalar, limit);
+                                let b = dispatch!(
+                                    backend,
+                                    select::<C0, C1>,
+                                    px,
+                                    &reps,
+                                    &d,
+                                    lv,
+                                    &mut vector,
+                                    limit,
+                                    None
+                                );
+                                // The generic arguments are constants bound
+                                // locally to keep the shared dispatch macro simple.
+                                assert_eq!(Some(a), b);
+                                assert_eq!(scalar, vector);
+                                let mut scalar = [91; 16];
+                                let mut vector = scalar;
+                                let a =
+                                    select_scalar::<0, 3>(px, &reps, &d, lv, &mut scalar, limit);
+                                let b = dispatch!(
+                                    backend,
+                                    select::<C0, CH>,
+                                    px,
+                                    &reps,
+                                    &d,
+                                    lv,
+                                    &mut vector,
+                                    limit,
+                                    None
+                                );
+                                assert_eq!(Some(a), b);
+                                assert_eq!(scalar, vector);
+                            }
+                        }
+                    }
+                    // Least-squares sums equal their scalar loop.
+                    for (slot, lv) in [&L2, &L3, &L4].into_iter().enumerate() {
+                        let idx: [u8; 16] =
+                            core::array::from_fn(|i| ((i * 7 + trial) % lv.w.len()) as u8);
+                        let s = dispatch!(
+                            backend,
+                            ls_sums::<C0, CH>,
+                            px,
+                            &reps,
+                            &idx,
+                            &WEIGHT_BYTES[slot]
+                        )
+                        .unwrap();
+                        let (mut aa, mut ab, mut bb) = (0, 0, 0);
+                        let (mut ax, mut bx) = ([0i32; 4], [0i32; 4]);
+                        for (i, n) in reps.iter() {
+                            let b = lv.w[usize::from(idx[i])];
+                            let a = 64 - b;
+                            aa += a * a * n;
+                            ab += a * b * n;
+                            bb += b * b * n;
+                            for c in 0..3 {
+                                ax[c] += a * i32::from(px[i][c]) * n;
+                                bx[c] += b * i32::from(px[i][c]) * n;
+                            }
+                        }
+                        assert_eq!((s.aa, s.ab, s.bb, s.ax, s.bx), (aa, ab, bb, ax, bx));
+                    }
+                }
+                // Also compare the exhaustive unit-weight specialization
+                // against scalar prefixes, including cutoffs inside a batch.
+                for (i, px) in blocks.iter().chain(&blocks[..1]).enumerate() {
+                    let mut reps = objective::Reps::distinct(px);
+                    let weights = [0, 1, 2, 4];
+                    let mut o = objective::Objective {
+                        visible: 0x57a3 ^ (trial as u16).wrapping_mul(0x1111),
+                        alpha: (trial % 4) as u8,
+                        alpha_weight: weights[trial % 4],
+                        colour_weight: weights[(trial / 4) % 3 + 1],
+                    };
+                    if i == blocks.len() {
+                        o.visible = u16::MAX;
+                        o.alpha_weight = 1;
+                        o.colour_weight = 1;
+                    }
+                    reps.objective = Some(o);
+                    for d in pairs(px) {
+                        for lv in [&L2, &L3, &L4] {
+                            for limit in [0, 1, 1000, u32::MAX] {
+                                let mut scalar = [91; 16];
+                                let mut vector = scalar;
+                                let a = objective::select_scalar::<0, 4>(
+                                    px,
+                                    &reps,
+                                    &d,
+                                    lv,
+                                    &mut scalar,
+                                    limit,
+                                );
+                                let b = dispatch!(
+                                    backend,
+                                    select::<C0, C1>,
+                                    px,
+                                    &reps,
+                                    &d,
+                                    lv,
+                                    &mut vector,
+                                    limit,
+                                    Some(o)
+                                );
+                                assert_eq!(Some(a), b);
+                                assert_eq!(scalar, vector);
+                            }
+                        }
+                    }
+                }
+                let moments = blocks.map(|px| {
+                    let rows = moment_rows::<3>(&px);
+                    let mut m = Moments::default();
+                    for row in rows {
+                        for k in 0..10 {
+                            m.m[k] += row[15].m[k];
+                        }
+                    }
+                    m
+                });
+                let estimates = dispatch!(backend, estimates::<CH>, &moments).unwrap();
+                for l in 0..if backend == 2 { 8 } else { 4 } {
+                    let expected = subset_estimate::<3>(&moments[l]);
+                    assert_eq!(estimates[l].0.to_bits(), expected.0.to_bits());
+                    assert_eq!(estimates[l].1.to_bits(), expected.1.to_bits());
+                }
+            }
+        }
+    }
+    // A fixed pair, a pair drawn from the block, and a zero-length pair.
+    fn pairs(px: &Block) -> [Pair; 3] {
+        let pixel = |i: usize| px[i].map(i32::from);
+        [
+            [[0, 31, 127, 255], [255, 77, 11, 0]],
+            [pixel(3), pixel(9)],
+            [pixel(5), pixel(5)],
+        ]
+    }
+    const C0: usize = 0;
+    const C1: usize = 4;
+    const CH: usize = 3;
 }
