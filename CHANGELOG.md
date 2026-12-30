@@ -1,5 +1,26 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Decoding of whole images: `decode` and `decode_into` for BC1, BC2, BC3, BC4,
+  BC5 and BC7, including signed BC4 and BC5, and `decode_hdr` and
+  `decode_hdr_into` for BC6H. The `parallel` feature adds a `_parallel` variant
+  of each. `DecodeFormat` names every readable format and converts from
+  `Format`, so read-only formats cannot be passed to `encode`.
+- Single-block decoders `decode_bc1`, `decode_bc1_opaque`, `decode_bc2`,
+  `decode_bc3`, `decode_bc4`, `decode_bc4_snorm`, `decode_bc5`,
+  `decode_bc5_snorm` and `decode_bc7`, next to the existing `decode_bc6h`.
+- `Error::UnsupportedFormat`, a `decode` fuzz target and the `decode_measure`
+  example.
+
+### Changed
+
+- `decode_bc6h` is faster and returns the same values.
+- The messages of `Error::InvalidStride`, `Error::ShortInput` and
+  `Error::ShortOutput` now fit decoding too.
+
 ## [0.2.5]
 
 2026-12-30

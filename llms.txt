@@ -1,8 +1,15 @@
 # texture-compressor
 
-> Rust encoders for raw BC blocks. Decode files, generate mips and write containers in the calling application.
+> Rust encoders and decoders for raw BC blocks. Read image files, generate mips and read or write containers in the calling application.
 
 For this version, add `texture-compressor = "0.2.5"` to Cargo.toml and import `texture_compressor`. Rust 1.98 or newer. Defaults enable `std` and `simd`. For scalar `no_std` with `alloc`, disable default features. Check [published API docs](https://docs.rs/texture-compressor/) for your selected version.
+
+## Unreleased
+
+- [Decode blocks to pixels](README.md#decode-blocks-to-pixels) with `decode(&blocks, format, width, height)` or `decode_into(.., &mut out, stride)`. `format` is a `Format` or a `DecodeFormat`, which adds BC2, signed BC4 and BC5, and BC1 without alpha. BC4 gives one byte per texel, BC5 two, the others RGBA8.
+- [Decode BC6H](src/decode.rs) with `decode_hdr` or `decode_hdr_into` to three `u16` half floats per texel. Strides count samples.
+- The `parallel` feature adds a `_parallel` variant of each. `decode_bc1` to `decode_bc7` decode one block.
+- [Measure decode speed](examples/decode_measure.rs) with `cargo run --release --example decode_measure`.
 
 ## Version 0.2.5
 

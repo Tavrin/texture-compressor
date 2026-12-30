@@ -141,17 +141,17 @@ impl Settings {
         self
     }
 }
-/// Image validation or encoding failure.
+/// Image validation, encoding or decoding failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
     /// Width or height is zero.
     EmptyImage,
-    /// The byte stride is smaller than a complete input row.
+    /// The row stride is smaller than a complete row.
     InvalidStride,
-    /// The input slice does not contain every visible texel.
+    /// The input slice does not contain every visible texel or block.
     ShortInput,
-    /// The output slice is smaller than [`encoded_len`].
+    /// The output slice is smaller than [`encoded_len`] or the decoded image.
     ShortOutput,
     /// Image or output size cannot be represented.
     Overflow,
@@ -159,18 +159,24 @@ pub enum Error {
     AllocationFailed,
     /// Input channels or alpha policy are incompatible with the output format.
     UnsupportedPolicy,
+    /// The format does not decode to the requested sample type: BC6H decodes
+    /// to half floats and every other format to bytes.
+    UnsupportedFormat,
 }
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Error::EmptyImage => "image width or height is zero",
-            Error::InvalidStride => "row stride is smaller than a complete input row",
-            Error::ShortInput => "input does not contain every visible texel",
-            Error::ShortOutput => "output buffer is smaller than the encoded length",
+            Error::InvalidStride => "row stride is smaller than a complete row",
+            Error::ShortInput => "input does not contain the whole image",
+            Error::ShortOutput => "output buffer is too small for the result",
             Error::Overflow => "image or output size cannot be represented",
             Error::AllocationFailed => "reserving the output buffer failed",
             Error::UnsupportedPolicy => {
                 "input channels or alpha policy are incompatible with the output format"
+            }
+            Error::UnsupportedFormat => {
+                "BC6H decodes to half floats and every other format to bytes"
             }
         })
     }
@@ -253,6 +259,9 @@ impl<'a> ImageView<'a> {
 /// Returns [`Error::EmptyImage`] for zero dimensions or [`Error::Overflow`]
 /// if the output size exceeds the supported address range.
 pub fn encoded_len(format: Format, width: u32, height: u32) -> Result<usize, Error> {
+    blocks_len(block_size(format), width, height)
+}
+fn blocks_len(block_size: usize, width: u32, height: u32) -> Result<usize, Error> {
     if width == 0 || height == 0 {
         return Err(Error::EmptyImage);
     }
@@ -260,7 +269,7 @@ pub fn encoded_len(format: Format, width: u32, height: u32) -> Result<usize, Err
     let h = (height as usize).checked_add(3).ok_or(Error::Overflow)? / 4;
     let len = w
         .checked_mul(h)
-        .and_then(|x| x.checked_mul(block_size(format)))
+        .and_then(|x| x.checked_mul(block_size))
         .ok_or(Error::Overflow)?;
     if len > isize::MAX as usize {
         return Err(Error::Overflow);
@@ -457,6 +466,17 @@ mod bc7;
 mod budget;
 mod coverage;
 pub use coverage::AlphaCoverage;
+
+mod decode;
+pub use decode::{
+    decode, decode_bc1, decode_bc1_opaque, decode_bc2, decode_bc3, decode_bc4, decode_bc4_snorm,
+    decode_bc5, decode_bc5_snorm, decode_bc7, decode_hdr, decode_hdr_into, decode_into,
+    DecodeFormat,
+};
+#[cfg(feature = "parallel")]
+pub use decode::{
+    decode_hdr_into_parallel, decode_hdr_parallel, decode_into_parallel, decode_parallel,
+};
 
 mod bc6h;
 mod hdr;

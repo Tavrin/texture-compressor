@@ -5,6 +5,7 @@ use crate::Effort;
 #[path = "bc6h_layout.rs"]
 mod layout;
 use crate::bc7::tables as partitions;
+use crate::decode::insert_zero;
 const MODES: [u8; 14] = [0, 1, 2, 6, 10, 14, 18, 22, 26, 30, 3, 7, 11, 15];
 const PREC: [u32; 14] = [10, 7, 11, 11, 11, 9, 8, 8, 8, 6, 10, 11, 12, 16];
 const DELTA: [[u32; 3]; 14] = [
@@ -123,60 +124,176 @@ fn palette(ep: &[[i32; 3]; 4], m: usize, signed: bool) -> [[[u16; 3]; 16]; 2] {
     }
     out
 }
-pub(crate) fn decode(block: &[u8; 16], signed: bool) -> [[u16; 3]; 16] {
-    let bits = u128::from_le_bytes(*block);
-    let tag = if bits & 3 < 2 { bits & 3 } else { bits & 31 };
-    let Some(m) = MODES.iter().position(|&x| u128::from(x) == tag) else {
-        return [[0; 3]; 16];
+// A run of consecutive block bits that lands on consecutive endpoint bits.
+#[derive(Clone, Copy)]
+struct Run {
+    word: u8,
+    from: u8,
+    mask: u16,
+    value: u8,
+    to: u8,
+}
+struct Runs {
+    runs: [Run; 32],
+    len: usize,
+}
+// Collapse LAYOUT into runs, split where one would cross into the upper word.
+const RUNS: [Runs; 14] = {
+    const EMPTY: Runs = Runs {
+        runs: [Run {
+            word: 0,
+            from: 0,
+            mask: 0,
+            value: 0,
+            to: 0,
+        }; 32],
+        len: 0,
     };
-    let mut raw = [0i32; 12];
-    for (pos, &(e, b)) in layout::LAYOUT[m].iter().enumerate() {
-        if e != 255 && bits & (1u128 << pos) != 0 {
-            raw[usize::from(e)] |= 1 << b;
-        }
-    }
-    let mut ep = [[0; 3]; 4];
-    for e in 0..if m < 10 { 4 } else { 2 } {
-        for c in 0..3 {
-            let mut v = raw[e * 3 + c];
-            if e == 0 {
-                if signed {
-                    v = sign(v, PREC[m]);
-                }
-            } else {
-                if signed || transformed(m) {
-                    v = sign(v, DELTA[m][c]);
-                }
-                if transformed(m) {
-                    v = (v + ep[0][c]) & ((1 << PREC[m]) - 1);
-                    if signed {
-                        v = sign(v, PREC[m]);
-                    }
-                }
+    let mut all = [EMPTY; 14];
+    let mut m = 0;
+    while m < 14 {
+        let layout = layout::LAYOUT[m];
+        let mut pos = 0;
+        while pos < layout.len() {
+            let (value, to) = layout[pos];
+            let start = pos;
+            pos += 1;
+            if value == 255 {
+                continue;
             }
-            ep[e][c] = v;
+            while pos < layout.len()
+                && pos != 64
+                && layout[pos].0 == value
+                && layout[pos].1 as usize == to as usize + pos - start
+            {
+                pos += 1;
+            }
+            let len = all[m].len;
+            all[m].runs[len] = Run {
+                word: (start / 64) as u8,
+                from: (start % 64) as u8,
+                mask: ((1u32 << (pos - start)) - 1) as u16,
+                value,
+                to,
+            };
+            all[m].len += 1;
         }
+        m += 1;
     }
-    for endpoint in &mut ep {
-        for c in endpoint {
-            *c = unquant(*c, PREC[m], signed);
+    all
+};
+// Mode number for each value of the five low bits; 14 is reserved.
+const MODE_OF: [u8; 32] = {
+    let mut all = [14; 32];
+    let mut m = 0;
+    while m < 14 {
+        let mut tag = MODES[m] as usize;
+        while tag < 32 {
+            all[tag] = m as u8;
+            // The first two modes have two tag bits, the others five.
+            tag += if m < 2 { 4 } else { 32 };
         }
+        m += 1;
     }
-    let pal = palette(&ep, m, signed);
-    let p = if m < 10 {
-        ((bits >> 77) & 31) as usize
+    all
+};
+// Subset of each texel as bit 3 of its nibble.
+const SUBSETS: [u64; 32] = {
+    let mut all = [0; 32];
+    let mut p = 0;
+    while p < 32 {
+        let mut i = 0;
+        while i < 16 {
+            all[p] |= (partitions::PART2[p] as u64 >> (2 * i) & 1) << (4 * i + 3);
+            i += 1;
+        }
+        p += 1;
+    }
+    all
+};
+pub(crate) fn decode(block: &[u8; 16], signed: bool) -> [[u16; 3]; 16] {
+    if signed {
+        core::array::from_fn(texels::<true>(block))
     } else {
-        0
-    };
-    let mut pos = if m < 10 { 82 } else { 65 };
-    let mut out = [[0; 3]; 16];
-    for (i, pixel) in out.iter_mut().enumerate() {
-        let n = if m < 10 { 3 } else { 4 } - usize::from(anchor(m, p, i));
-        let idx = ((bits >> pos) & ((1 << n) - 1)) as usize;
-        *pixel = pal[pattern(m, p, i)][idx];
-        pos += n;
+        core::array::from_fn(texels::<false>(block))
     }
-    out
+}
+/// The decoded texels of a block, by index.
+pub(crate) fn texels<const SIGNED: bool>(block: &[u8; 16]) -> impl Fn(usize) -> [u16; 3] {
+    let (palette, indices) = parse::<SIGNED>(block);
+    move |i| {
+        let k = (indices >> (4 * i)) as usize & 15;
+        [palette[0][k], palette[1][k], palette[2][k]]
+    }
+}
+// Palette per channel, and a four-bit index per texel. The two palettes of a
+// partitioned block have eight entries each.
+fn parse<const SIGNED: bool>(block: &[u8; 16]) -> ([[u16; 16]; 3], u64) {
+    let bits = u128::from_le_bytes(*block);
+    let words = [bits as u64, (bits >> 64) as u64];
+    let m = usize::from(MODE_OF[(words[0] & 31) as usize]);
+    if m >= 14 {
+        return ([[0; 16]; 3], 0);
+    }
+    let mut raw = [0i32; 16];
+    for run in &RUNS[m].runs[..RUNS[m].len] {
+        let field = (words[usize::from(run.word & 1)] >> run.from) as u16 & run.mask;
+        raw[usize::from(run.value & 15)] |= i32::from(field) << (run.to & 15);
+    }
+    let (two, transformed, prec) = (m < 10, transformed(m), PREC[m]);
+    let top = if SIGNED { 1 << (prec - 1) } else { 0 };
+    let delta = DELTA[m].map(|bits| {
+        if SIGNED || transformed {
+            1 << (bits - 1)
+        } else {
+            0
+        }
+    });
+    let mask = if transformed { (1 << prec) - 1 } else { -1 };
+    // Sign extension is (x ^ top) - top, with zero for top where there is none.
+    let ep: [[i32; 4]; 3] = core::array::from_fn(|c| {
+        let base = (raw[c] ^ top) - top;
+        let add = if transformed { base } else { 0 };
+        let resign = if transformed { top } else { 0 };
+        core::array::from_fn(|e| {
+            let v = if e == 0 {
+                base
+            } else {
+                let v = (raw[e * 3 + c] ^ delta[c]) - delta[c];
+                (((v + add) & mask) ^ resign) - resign
+            };
+            unquant(v, prec, SIGNED)
+        })
+    });
+    let blend = |a: i32, b: i32, w: i32| finish((a * (64 - w) + b * w + 32) >> 6, SIGNED);
+    let palette = ep.map(|[a, b, c, d]| {
+        let mut out = [0; 16];
+        if two {
+            let (first, second) = out.split_at_mut(8);
+            for ((p, q), w) in first.iter_mut().zip(second).zip(W3) {
+                (*p, *q) = (blend(a, b, w), blend(c, d, w));
+            }
+        } else {
+            for (p, w) in out.iter_mut().zip(W4) {
+                *p = blend(a, b, w);
+            }
+        }
+        out
+    });
+    if !two {
+        return (palette, insert_zero(words[1] >> 1, 3));
+    }
+    let p = (words[1] >> 13) as usize & 31;
+    let indices = insert_zero(words[1] >> 18, 2);
+    let indices = insert_zero(indices, partitions::ANCHOR2[p] * 3 + 2);
+    (palette, widen(indices) | SUBSETS[p])
+}
+// Spread sixteen three-bit fields to four bits each.
+fn widen(x: u64) -> u64 {
+    let x = x & 0xff_ffff | (x & 0xffff_ff00_0000) << 8;
+    let x = x & 0x0000_0fff_0000_0fff | (x & 0x00ff_f000_00ff_f000) << 4;
+    let x = x & 0x003f_003f_003f_003f | (x & 0x0fc0_0fc0_0fc0_0fc0) << 2;
+    x & 0x0707_0707_0707_0707 | (x & 0x3838_3838_3838_3838) << 1
 }
 // libm avoids platform libc variation; all search comparisons are f64.
 pub(crate) fn perceptual(x: f32) -> f64 {

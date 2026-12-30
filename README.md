@@ -1,8 +1,9 @@
 # texture-compressor
 
-Compress texture maps in Rust for a game asset pipeline, a texture tool or a
-renderer. The encoder produces deterministic GPU blocks on native targets and
-WebAssembly. Start with `Effort::Balanced` and choose a format for each map.
+Compress and decompress texture maps in Rust for a game asset pipeline, a
+texture tool or a renderer. The encoder produces deterministic GPU blocks on
+native targets and WebAssembly, and the decoder turns BC1 to BC7 blocks back
+into pixels. Start with `Effort::Balanced` and choose a format for each map.
 
 | Task | Rust entry point | Cargo feature |
 | --- | --- | --- |
@@ -11,6 +12,7 @@ WebAssembly. Start with `Effort::Balanced` and choose a format for each map.
 | [Roughness, metalness and masks](#single-channel-to-bc4) | `ImageView::r8` → `Format::Bc4` | Default |
 | [Normal map XY](#normal-map-to-bc5) | `ImageView::rg8` → `Format::Bc5` | Default |
 | [HDR environment maps](#hdr-rgb-to-bc6h) | `HdrImageView::rgb_f32` → `encode_hdr` with `Format::Bc6hUf16` | Default |
+| [Turn blocks back into pixels](#decode-blocks-to-pixels) | `decode` or `decode_into`; `decode_hdr` for BC6H | Default |
 | [Reuse an output buffer](#usage) | `encoded_len` and `encode_into` or `encode_hdr_into` | Default |
 | [Encode byte images with Rayon](#cargo-features) | `encode_parallel` or `encode_into_parallel` | `parallel` |
 | [Keep zero alpha exact in UI cutouts](#exact-transparent-texels-in-bc7) | `Format::Bc7` with `AlphaPolicy::PreserveZeroAlpha` | Default |
@@ -54,6 +56,70 @@ let blocks = encode(image, &Settings::new(Format::Bc7, Effort::Balanced))?;
 assert_eq!(blocks.len(), 16);
 # Ok::<(), texture_compressor::Error>(())
 ```
+
+### Decode blocks to pixels
+
+```rust
+use texture_compressor::{decode, decode_into, DecodeFormat, Format};
+
+let blocks = [0u8; 2 * 16]; // two BC3 blocks hold a 6x3 image
+let rgba = decode(&blocks, Format::Bc3, 6, 3)?;
+assert_eq!(rgba.len(), 6 * 3 * 4);
+
+// BC2 can be read but not written. Rows start 32 bytes apart here.
+let mut buffer = [0u8; 3 * 32];
+decode_into(&blocks, DecodeFormat::Bc2, 6, 3, &mut buffer, 32)?;
+# Ok::<(), texture_compressor::Error>(())
+```
+
+The decode functions take a `Format` or a `DecodeFormat`. `DecodeFormat` adds
+the formats this crate reads but does not write, so they cannot be passed to
+`encode`.
+
+| `DecodeFormat` | Output | Samples per texel |
+| --- | --- | ---: |
+| `Bc1`, `Bc1Opaque`, `Bc2`, `Bc3`, `Bc7` | RGBA8 | 4 |
+| `Bc4`, `Bc4Snorm` | red byte | 1 |
+| `Bc5`, `Bc5Snorm` | red and green bytes | 2 |
+| `Bc6hUf16`, `Bc6hSf16` with `decode_hdr` | RGB binary16 bits in `u16` | 3 |
+
+- Data holds one image: call once per mip level, array layer or cube face.
+  Sizes need not be multiples of four. Extra input is ignored, and truncated
+  input returns `Error::ShortInput` before any allocation.
+- Signed formats store each `i8` in a byte, from -127 to 127. Read them with
+  `u8::cast_signed`.
+- sRGB data stays sRGB. Premultiplied alpha (DXT2 and DXT4) stays premultiplied.
+- `Bc1` makes the fourth colour of three-colour blocks transparent black.
+  `Bc1Opaque` makes it opaque black, for data stored without alpha.
+- BC6H and BC7 have one correct result, and reserved modes decode to zero.
+  Direct3D leaves some rounding open for the others: colours, BC4 and BC5 round
+  to the nearest 8-bit value, and BC3 alpha computes `(x + 1) / 7` or
+  `(x + 1) / 5`. A GPU can differ by a small amount and filters BC4 and BC5 with
+  more than 8 bits.
+- `decode_bc1` to `decode_bc7` decode a single block.
+
+The output equals `bcdec_rs` 0.2.1 on random and encoded blocks, except in two
+cases. For signed BC4 and BC5 endpoints stored as -127 and -128, `bcdec_rs`
+clamps before comparing them; this crate compares the stored values, as the
+[Direct3D specification](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm)
+does (section 19.5.10). Khronos leaves that pair undefined. For signed BC6H,
+values that scale to zero keep their sign, as in the Khronos specification.
+Direct3D's sample code and `bcdec_rs` drop it.
+
+Speed on one thread for a 2048x2048 picture, in million texels per second. These
+are medians of nine alternating runs on a Ryzen 9 7945HX that was busy with other
+work, so compare the two columns, not the absolute values. Reproduce with
+`cargo run --release --example decode_measure`.
+
+| Format | This crate | `bcdec_rs` 0.2.1 |
+| --- | ---: | ---: |
+| BC1 | 621 | 458 |
+| BC2 | 359 | 256 |
+| BC3 | 247 | 209 |
+| BC4 unsigned / signed | 1181 / 1049 | 981 / 879 |
+| BC5 unsigned / signed | 561 / 489 | 479 / 409 |
+| BC6H unsigned / signed | 66 / 62 | 54 / 45 |
+| BC7 opaque / with alpha | 172 / 222 | 87 / 99 |
 
 ### Choosing an alpha policy
 
@@ -273,7 +339,8 @@ and `Error` are also `#[non_exhaustive]`, so matches on them need a wildcard arm
   forbids unsafe code in the crate.
 - Enable `parallel` for `encode_parallel` and `encode_into_parallel`.
   They use the current Rayon pool and produce the same bytes as sequential
-  encoding for byte images.
+  encoding for byte images. It also adds a `_parallel` variant of `decode`,
+  `decode_into`, `decode_hdr` and `decode_hdr_into`.
 - Enable `simd-diagnostics` to select a supported backend for a test process
   with `TEXENC_SIMD`. The `identity` example prints encoded bytes for comparison.
 
@@ -320,7 +387,7 @@ multi-thread performance or quality on every unseen texture.
 
 ### Fuzzing
 
-`fuzz/` holds four libFuzzer targets (run with `cargo +nightly fuzz run
+`fuzz/` holds five libFuzzer targets (run with `cargo +nightly fuzz run
 <target>` from the repository root; seed corpora are in `fuzz/corpus/`):
 
 - `bc6h_encode`: arbitrary f32 and binary16 bit patterns (NaN, infinities,
@@ -329,6 +396,10 @@ multi-thread performance or quality on every unseen texture.
   `decode_bc6h`. Checks the output length, equality of the two entry points, an
   untouched output tail, and finite unsigned decodes.
 - `bc6h_decode`: arbitrary 16-byte blocks through `decode_bc6h`, both signs.
+- `decode`: arbitrary blocks through `decode_into` and `decode_hdr_into`, every
+  format, sizes up to 21x21, any stride. Checks the errors, untouched row
+  padding and every texel against `bcdec_rs`. It is new and has had one minute
+  (1,008,330 runs, no failure); the table below does not include it.
 - `bc5_peak`: BC4 and BC5 `PeakBounded` at every preset on strided R8, RG8 and
   RGBA8 input. Checks determinism and that no block channel's peak byte error
   exceeds the range fit's, with a separate round-to-nearest BC4 decoder.

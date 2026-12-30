@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+bcdec_rs = "0.2"
 
 [dependencies.texture-compressor]
 path = ".."
@@ -26,6 +27,13 @@ bench = false
 [[bin]]
 name = "bc6h_decode"
 path = "fuzz_targets/bc6h_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
 test = false
 doc = false
 bench = false
