@@ -16,6 +16,9 @@
 use super::tables::ANCHOR2;
 use super::{put, solid_rgba, MASKS2};
 
+#[path = "bc7_cutoff.rs"]
+mod cutoff;
+
 #[path = "bc7_search.rs"]
 mod search;
 
@@ -335,13 +338,8 @@ fn quantize_with<const C0: usize, const C1: usize>(
     let table = &QUANT[prec.bits];
     let mut d = [[255i32; 4]; 2];
     for k in 0..2 {
-        let p = if C1 == 4 && prec.pbit == PBit::Unique && matches!(t[k][3], 0 | 255) {
-            usize::from(t[k][3] == 255)
-        } else {
-            choice[k]
-        };
         for c in C0..C1 {
-            d[k][c] = i32::from(table[p][t[k][c] as usize]);
+            d[k][c] = i32::from(table[choice[k]][t[k][c] as usize]);
         }
     }
     d
@@ -755,7 +753,25 @@ fn fit<const C0: usize, const C1: usize>(
     rounds: usize,
     force_p1: bool,
 ) -> Fit {
-    let d = quantize::<C0, C1>(&axis_targets::<C0, C1>(px, reps), prec, force_p1);
+    let targets = axis_targets::<C0, C1>(px, reps);
+    fit_seeded::<C0, C1>(px, reps, &targets, prec, lv, iters, rounds, force_p1)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the fit parameters are independent knobs shared by every mode"
+)]
+fn fit_seeded<const C0: usize, const C1: usize>(
+    px: &Block,
+    reps: &Reps,
+    targets: &Pair,
+    prec: Prec,
+    lv: &Levels,
+    iters: usize,
+    rounds: usize,
+    force_p1: bool,
+) -> Fit {
+    let d = quantize::<C0, C1>(targets, prec, force_p1);
     let mut best = Fit {
         err: 0,
         d,
@@ -1134,98 +1150,284 @@ fn mode6(px: &Block, reps: &Reps, opaque: bool, refine: bool) -> Fit {
     }
 }
 
-// Mode 5 (sel unused) or mode 4 with index selection `sel`.
-fn dual(px: &Block, reps: &Reps, mode: usize, sel: usize, rounds: usize) -> (Fit, Fit) {
-    if mode == 5 {
-        (
-            fit::<0, 3>(px, reps, P5C, &L2, 2, rounds, false),
-            fit::<3, 4>(px, reps, P5A, &L2, 2, rounds, false),
-        )
-    } else {
-        let (cl, al): (&Levels, &Levels) = if sel == 0 { (&L2, &L3) } else { (&L3, &L2) };
-        (
-            fit::<0, 3>(px, reps, P4C, cl, 2, rounds, false),
-            fit::<3, 4>(px, reps, P4A, al, 2, rounds, false),
-        )
-    }
+// The axis depends on the observations, independently of the layout's
+// precision and selector count. A scalar axis spans the exact extrema.
+fn dual_targets(px: &Block, reps: &Reps) -> [Pair; 2] {
+    [
+        axis_targets::<0, 3>(px, reps),
+        search::scalar_targets(px, reps),
+    ]
 }
 
-pub(super) fn preserving_zero_alpha(px: &Block, effort: crate::Effort) -> Option<[u8; 16]> {
-    if !px.iter().any(|p| p[3] == 0) {
+// Mode 5 (sel unused) or mode 4 with index selection `sel`.
+fn dual(
+    px: &Block,
+    reps: &Reps,
+    targets: &[Pair; 2],
+    mode: usize,
+    sel: usize,
+    rounds: usize,
+) -> (Fit, Fit) {
+    let (cp, cl, ap, al) = search::dual_layout(mode, sel);
+    (
+        fit_seeded::<0, 3>(px, reps, &targets[0], cp, cl, 2, rounds, false),
+        fit_seeded::<3, 4>(px, reps, &targets[1], ap, al, 2, rounds, false),
+    )
+}
+
+#[inline]
+fn alpha_matches(source: u8, decoded: u8, threshold: u8) -> bool {
+    (source != 0 || decoded == 0) && (source >= threshold) == (decoded >= threshold)
+}
+
+// Threshold zero is exactly the original zero-alpha constraint. A fully
+// opaque block already meets every cutoff, including in an ordinary SIMD batch.
+#[inline]
+pub(super) fn constrained_alpha(
+    px: &Block,
+    effort: crate::Effort,
+    policy: crate::AlphaPolicy,
+) -> Option<[u8; 16]> {
+    let threshold = match policy {
+        crate::AlphaPolicy::PreserveZeroAlpha => 0,
+        crate::AlphaPolicy::PreserveAlphaTest { threshold } => threshold,
+        _ => return None,
+    };
+    if (threshold == 0 && !px.iter().any(|p| p[3] == 0))
+        || (threshold != 0 && px.iter().all(|p| p[3] == 255))
+    {
         return None;
     }
-    let cfg = if effort == crate::Effort::Quality {
-        &QUALITY
-    } else {
-        &BALANCED
-    };
-    if let Some(block) = search::preserving_zero_alpha(px, cfg) {
-        return Some(block);
+    Some(fit_constrained(px, effort, threshold))
+}
+
+// Find the nearest *legal* decoded selector. Mode 6 shares it with RGB,
+// while modes 4/5 here use a separate alpha stream. A quantized palette
+// may have lost one side of the cutoff entirely.
+fn cutout_select<const FIRST: usize>(
+    px: &Block,
+    d: Pair,
+    levels: &Levels,
+    threshold: u8,
+) -> Option<Fit> {
+    let mut palette = [[0u8; 4]; 16];
+    let palette = &mut palette[..levels.w.len()];
+    for (p, &w) in palette.iter_mut().zip(levels.w) {
+        for c in FIRST..4 {
+            p[c] = (((64 - w) * d[0][c] + w * d[1][c] + 32) >> 6) as u8;
+        }
     }
-    let lo = px.iter().map(|p| p[3]).min().unwrap();
-    let hi = px.iter().map(|p| p[3]).max().unwrap();
-    let reps = Reps::distinct(px);
+    let mut fit = Fit {
+        d,
+        idx: [0; 16],
+        err: 0,
+    };
+    for (p, index) in px.iter().zip(&mut fit.idx) {
+        let mut best = u32::MAX;
+        for (i, q) in palette.iter().enumerate() {
+            if alpha_matches(p[3], q[3], threshold) {
+                let mut err = 0;
+                for c in FIRST..4 {
+                    err += u32::from(p[c].abs_diff(q[c])).pow(2);
+                }
+                if err < best {
+                    best = err;
+                    *index = i as u8;
+                }
+            }
+        }
+        if best == u32::MAX {
+            return None;
+        }
+        fit.err += best;
+    }
+    Some(fit)
+}
+
+fn fit_cutout(px: &Block, reps: &Reps, rounds: usize, threshold: u8, quality: bool) -> [u8; 16] {
+    let [rgb, targets] = dual_targets(px, reps);
+    // Mode 5 stores both alpha endpoints in full. Min and max therefore
+    // represent every required class, including zero, for every threshold.
+    let fit_dual = |mode, sel, limit| {
+        let (cp, cl, ap, al) = search::dual_layout(mode, sel);
+        let d = quantize::<3, 4>(&targets, ap, false);
+        let alpha = cutout_select::<3>(px, d, al, threshold)?;
+        if alpha.err >= limit {
+            return None;
+        }
+        let color = fit_seeded::<0, 3>(px, reps, &rgb, cp, cl, 2, rounds, false);
+        let err = color.err + alpha.err;
+        (err < limit).then_some((
+            err,
+            search::Cand::Dual {
+                mode,
+                rotation: 0,
+                sel,
+                color,
+                alpha,
+            },
+        ))
+    };
+    let (mut limit, mut best) =
+        fit_dual(5, 0, u32::MAX).expect("mode 5 endpoints span every required alpha class");
+    for sel in 0..2 {
+        if let Some((error, candidate)) = fit_dual(4, sel, limit) {
+            (limit, best) = (error, candidate);
+        }
+    }
+    if limit != 0 {
+        // Keep mode 6's sixteen levels available on smooth gradients.
+        let seed = fit::<0, 4>(px, reps, P6, &L4, 2, rounds, false);
+        if let Some(candidate) = cutout_select::<0>(px, seed.d, &L4, threshold) {
+            if candidate.err < limit {
+                limit = candidate.err;
+                best = search::Cand::Six(candidate);
+            }
+        }
+        if targets[0][3] == 0 && targets[1][3] != 0 && limit != 0 {
+            if let Some(f) = refine_zero_endpoint(px, reps, seed, rounds, threshold, limit) {
+                best = search::Cand::Six(f);
+            }
+        }
+    }
+    // Refine only the final fit so the search and all tie breaks stay fixed.
+    best.pack_cutout(px, threshold, quality)
+}
+
+fn fit_constrained(px: &Block, effort: crate::Effort, threshold: u8) -> [u8; 16] {
+    if let Some(block) = solid_rgba(px) {
+        return block;
+    }
+    // The wider presets can already have an exact solution, including
+    // rotated or partitioned blocks. Keep the mode if the mask is legal.
+    // Fast goes directly to the constrained fits to avoid a Balanced search.
     let rounds = match effort {
         crate::Effort::Fast => 0,
         crate::Effort::Balanced => 1,
         crate::Effort::Quality => 2,
     };
-    let mut best = (u32::MAX, [0; 16]);
-    // Keep mode 6's sixteen alpha levels available under the zero constraint.
-    // Pin a zero-alpha selector and quantize its endpoint with p-bit zero.
-    let seed = fit::<0, 4>(px, &reps, P6, &L4, 2, rounds, false);
-    for zero in 0..2 {
-        let mut f = seed;
-        for pass in 0..=rounds + 1 {
-            let mut targets = if pass == 0 {
-                f.d
-            } else {
-                let Some(targets) = least_squares::<0, 4>(px, &reps, &f.idx, &L4) else {
-                    break;
-                };
-                targets
-            };
-            targets[zero][3] = 0;
-            f.d = quantize::<0, 4>(&targets, P6, false);
-            select::<0, 4>(px, &reps, &f.d, &L4, &mut f.idx, u32::MAX);
-            f.err = 0;
-            for (i, p) in px.iter().enumerate() {
-                if p[3] == 0 {
-                    f.idx[i] = (zero * 15) as u8;
-                }
-                let w = L4.w[usize::from(f.idx[i])];
-                for c in 0..4 {
-                    let decoded = ((64 - w) * f.d[0][c] + w * f.d[1][c] + 32) >> 6;
-                    let delta = i32::from(p[c]) - decoded;
-                    f.err += (delta * delta) as u32;
-                }
-            }
-            if f.err < best.0 {
-                best = (f.err, pack6(f));
-            }
+    if rounds != 0 {
+        let cfg = if effort == crate::Effort::Quality {
+            &QUALITY
+        } else {
+            &BALANCED
+        };
+        if let Some(block) = search::preserving_alpha(px, cfg, threshold) {
+            return block;
         }
     }
-    for (mode, sel, cp, cl, ap, al) in [
-        (5, 0, P5C, &L2, P5A, &L2),
-        (4, 0, P4C, &L2, P4A, &L3),
-        (4, 1, P4C, &L3, P4A, &L2),
-    ] {
-        let color = fit::<0, 3>(px, &reps, cp, cl, 2, rounds, false);
-        let mut targets = [[0; 4]; 2];
-        targets[0][3] = i32::from(lo);
-        targets[1][3] = i32::from(hi);
+
+    let reps = Reps::distinct(px);
+    if threshold != 0 {
+        return fit_cutout(
+            px,
+            &reps,
+            rounds,
+            threshold,
+            effort == crate::Effort::Quality,
+        );
+    }
+    // Always start with a valid block. In unrotated modes 4/5 alpha has
+    // its own selectors. A zero texel projects exactly onto endpoint 0,
+    // including when the high endpoint also quantizes to zero.
+    let [rgb, targets] = dual_targets(px, &reps);
+    debug_assert_eq!(targets[0][3], 0);
+    let fit_dual = |mode, sel| {
+        let (cp, cl, ap, al) = search::dual_layout(mode, sel);
+        let color = fit_seeded::<0, 3>(px, &reps, &rgb, cp, cl, 2, rounds, false);
         let mut alpha = Fit {
             d: quantize::<3, 4>(&targets, ap, false),
             idx: [0; 16],
             err: 0,
         };
         alpha.err = select::<3, 4>(px, &reps, &alpha.d, al, &mut alpha.idx, u32::MAX);
-        let error = color.err + alpha.err;
-        if error < best.0 {
-            best = (error, pack_dual(mode, 0, sel, color, alpha));
+        (color.err + alpha.err, pack_dual(mode, 0, sel, color, alpha))
+    };
+    let mut best = fit_dual(5, 0);
+    for sel in 0..2 {
+        let candidate = fit_dual(4, sel);
+        if candidate.0 < best.0 {
+            best = candidate;
         }
     }
-    Some(best.1)
+    if best.0 == 0 {
+        return best.1;
+    }
+    let seed = fit::<0, 4>(px, &reps, P6, &L4, 2, rounds, false);
+    refine_zero_endpoint(px, &reps, seed, rounds, 0, best.0).map_or(best.1, pack6)
+}
+
+// Mode 6 shares its p-bit between alpha and RGB. A free fit can quantize
+// zero to one and lose all sixteen levels as candidates for a soft edge.
+// Try each endpoint pinned to zero. A nonzero cutoff additionally restricts
+// every selector during refinement. Never displace a better valid encoding.
+fn refine_zero_endpoint(
+    px: &Block,
+    reps: &Reps,
+    seed: Fit,
+    rounds: usize,
+    threshold: u8,
+    mut limit: u32,
+) -> Option<Fit> {
+    let mut best = None;
+    for zero in 0..2 {
+        let mut f = seed;
+        for pass in 0..=rounds + 1 {
+            let mut targets = if pass == 0 {
+                f.d
+            } else {
+                let Some(targets) = least_squares::<0, 4>(px, reps, &f.idx, &L4) else {
+                    break;
+                };
+                targets
+            };
+            let previous = f.d;
+            targets[zero][3] = 0;
+            f.d = quantize::<0, 4>(&targets, P6, false);
+            // Each p-bit is shared by RGBA. Constrain the entire endpoint
+            // here, leaving the ordinary quantizer and other modes alone.
+            for (endpoint, target) in f.d.iter_mut().zip(targets) {
+                if matches!(target[3], 0 | 255) {
+                    let p = usize::from(target[3] == 255);
+                    *endpoint = target.map(|v| i32::from(QUANT[P6.bits][p][v as usize]));
+                }
+            }
+            // The same quantized endpoints select the same indices again.
+            // Pass zero still needs to enforce the policy on the free seed.
+            if pass != 0 && f.d == previous {
+                break;
+            }
+            if threshold != 0 {
+                let Some(candidate) = cutout_select::<0>(px, f.d, &L4, threshold) else {
+                    break;
+                };
+                f = candidate;
+            } else {
+                select::<0, 4>(px, reps, &f.d, &L4, &mut f.idx, u32::MAX);
+                f.err = 0;
+                for (i, p) in px.iter().enumerate() {
+                    // If both endpoints have alpha zero, keep RGB selectors.
+                    if p[3] == 0 && f.d[1 - zero][3] != 0 {
+                        f.idx[i] = (zero * 15) as u8;
+                    }
+                    let w = L4.w[usize::from(f.idx[i])];
+                    for c in 0..4 {
+                        let decoded = ((64 - w) * f.d[0][c] + w * f.d[1][c] + 32) >> 6;
+                        let delta = i32::from(p[c]) - decoded;
+                        f.err += (delta * delta) as u32;
+                    }
+                }
+            }
+            if f.err < limit {
+                limit = f.err;
+                best = Some(f);
+                if f.err == 0 {
+                    return best;
+                }
+            }
+        }
+    }
+    best
 }
 
 pub(super) fn encode(px: &Block) -> [u8; 16] {
@@ -1247,12 +1449,13 @@ pub(super) fn encode(px: &Block) -> [u8; 16] {
         // Mode 4 spends its extra selector precision on alpha or colour; it
         // runs only when alpha varies (mode 5 represents constant alpha
         // exactly) and the error so far is still high.
-        let alpha_varies = px.iter().any(|p| p[3] != px[0][3]);
+        let targets = dual_targets(px, &reps);
+        let alpha_varies = targets[1][0][3] != targets[1][1][3];
         for (mode, sel) in [(5, 0), (4, 0), (4, 1)] {
             if mode == 4 && (!alpha_varies || best_err <= MODE4_GATE) {
                 continue;
             }
-            let (c, a) = dual(px, &reps, mode, sel, rounds);
+            let (c, a) = dual(px, &reps, &targets, mode, sel, rounds);
             if c.err + a.err < best_err {
                 best_err = c.err + a.err;
                 best = pack_dual(mode, 0, sel, c, a);
@@ -1275,7 +1478,8 @@ pub(super) fn encode(px: &Block) -> [u8; 16] {
         for p in &mut rotated {
             p.swap(r, 3);
         }
-        let (c, a) = dual(&rotated, &reps, 5, 0, rounds);
+        let targets = dual_targets(&rotated, &reps);
+        let (c, a) = dual(&rotated, &reps, &targets, 5, 0, rounds);
         if c.err + a.err < best_err {
             best_err = c.err + a.err;
             best = pack_dual(5, r + 1, 0, c, a);
@@ -1313,7 +1517,7 @@ pub(super) fn encode_batch(
     blocks: &[Block; 8],
     out: &mut [u8],
     effort: crate::Effort,
-    hide_transparent: bool,
+    alpha: crate::AlphaPolicy,
 ) {
     // Solid blocks return before using a seed, and nonopaque blocks use
     // the separate visibility-aware fit. Avoid work for batches where no
@@ -1331,8 +1535,12 @@ pub(super) fn encode_batch(
     } else {
         QUALITY
     }
-    .hiding_transparent(hide_transparent);
+    .hiding_transparent(alpha == crate::AlphaPolicy::IgnoreTransparentColour);
     for (slot, dst) in out.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+        if let Some(block) = constrained_alpha(&blocks[slot], effort, alpha) {
+            *dst = block;
+            continue;
+        }
         dst.copy_from_slice(&search::encode_seeded(
             &blocks[slot],
             &cfg,
@@ -1349,6 +1557,47 @@ pub(super) fn batch_width() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nonopaque_fast_dual_matches_fresh_fits() {
+        for trial in 0..72 {
+            let mut px: Block = core::array::from_fn(|i| {
+                let i = i % (1 + trial % 16);
+                [
+                    (i * 13 + trial) as u8,
+                    (i * 7) as u8,
+                    63,
+                    [0, 1, 127, 128, 255][(i + trial) % 5],
+                ]
+            });
+            for p in &mut px {
+                p.swap(3, trial % 4);
+            }
+            let reps = Reps::distinct(&px);
+            let targets = dual_targets(&px, &reps);
+            let rounds = trial % 3;
+            for (mode, sel) in [(5, 0), (4, 0), (4, 1)] {
+                let (cp, cl, ap, al) = search::dual_layout(mode, sel);
+                let c = fit::<0, 3>(&px, &reps, cp, cl, 2, rounds, false);
+                let a = fit::<3, 4>(&px, &reps, ap, al, 2, rounds, false);
+                let (cached_c, cached_a) = dual(&px, &reps, &targets, mode, sel, rounds);
+                for (x, y) in [(c, cached_c), (a, cached_a)] {
+                    assert_eq!((x.err, x.d, x.idx), (y.err, y.d, y.idx));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_mode6_uses_the_minimum_error_pbit_at_alpha_extremes() {
+        // With three same-parity colour bytes it is cheaper to move alpha
+        // by one than to force every colour to the other parity.
+        let targets = [[11, 33, 55, 0], [10, 32, 54, 255]];
+        assert_eq!(
+            quantize::<0, 4>(&targets, P6, false),
+            [[11, 33, 55, 1], [10, 32, 54, 254]]
+        );
+    }
 
     fn decoded_sse(px: &Block, block: &[u8; 16]) -> u64 {
         let d = super::super::independent_decoder::decode(block);
@@ -1443,7 +1692,8 @@ mod tests {
                             p.swap(rotation - 1, 3);
                         }
                     }
-                    let (c, a) = dual(&src, &reps, mode, sel, rotation % 2);
+                    let targets = dual_targets(&src, &reps);
+                    let (c, a) = dual(&src, &reps, &targets, mode, sel, rotation % 2);
                     let block = pack_dual(mode, rotation, sel, c, a);
                     assert_eq!(u64::from(c.err + a.err), decoded_sse(&px, &block));
                 }

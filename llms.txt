@@ -1,0 +1,19 @@
+# texture-compressor
+
+> Rust encoders for raw BC blocks. Decode files, generate mips and write containers in the calling application.
+
+For this version, add `texture-compressor = "0.2.5"` to Cargo.toml and import `texture_compressor`. Rust 1.98 or newer. Defaults enable `std` and `simd`. For scalar `no_std` with `alloc`, disable default features. Check [published API docs](https://docs.rs/texture-compressor/) for your selected version.
+
+## Version 0.2.5
+
+- [Choose a format](README.md) for colour, masks, normal maps or HDR. Start with `Settings::new(format, Effort::Balanced)`.
+- [Encode byte images](src/lib.rs) with `ImageView::rgba8` for BC1/3/7, `r8` for BC4 or `rg8` for BC5. Strides count bytes. Use `encode` or `encoded_len` and `encode_into`. The `parallel` feature adds `encode_parallel` and `encode_into_parallel`.
+- [Choose alpha handling](README.md#choosing-an-alpha-policy) with `Settings::with_alpha`. BC1 supports `PunchThrough`. BC7 supports `IgnoreTransparentColour`. The default keeps straight alpha for BC3 and BC7.
+- [Encode HDR](src/hdr.rs) with `HdrImageView` and `encode_hdr` or `encode_hdr_into`. Strides count samples. Use `decode_bc6h` to inspect a block.
+- [Compare output across backends](examples/identity.rs) with `cargo run --release --example identity`. [BC6H identity](examples/bc6h_identity.rs) uses an external HDR corpus.
+
+## BC7 cutouts in 0.2.5
+
+- [Compare cutout policies](examples/bc7_cutout.rs) with `cargo run --release --example bc7_cutout`. `AlphaPolicy::PreserveZeroAlpha` keeps zeros exact. `AlphaPolicy::PreserveAlphaTest { threshold }` also preserves each decoded texel's `alpha >= threshold` decision.
+- [Adjust mip coverage](src/coverage.rs) with `AlphaCoverage::from_base`, `adjust_mip` on each independently filtered RGBA8 level and `policy()` for encoding. [Run the fern and grass example](examples/bc7_mips.rs) with `cargo run --release --example bc7_mips`. The guarantees apply before texture filtering. Quality refines alpha at cutoff crossings within a block. Check filtered silhouettes separately.
+- [Export a BC7_UNORM DDS mip chain](examples/bc7_dds.rs) with `cargo run --release --example bc7_dds -- cutout.dds`. Append `input.rgba width height` for packed linear RGBA8 with straight alpha. The example checks decoded texels at cutoff 128 and creates a new file. [Input requirements](README.md#export-a-cutout-as-dds).

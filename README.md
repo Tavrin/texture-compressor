@@ -1,37 +1,47 @@
 # texture-compressor
 
-Encode decoded pixels into GPU block-compressed BC1, BC3, BC4, BC5, BC6H and BC7
-textures with Fast, Balanced and Quality search presets. Encoding is
-deterministic for a given input and settings. The crate supports native and
-WebAssembly targets. It returns raw blocks; it does not decode image files,
-generate mipmaps, or write texture containers.
+Compress texture maps in Rust for a game asset pipeline, a texture tool or a
+renderer. The encoder produces deterministic GPU blocks on native targets and
+WebAssembly. Start with `Effort::Balanced` and choose a format for each map.
+
+| Task | Rust entry point | Cargo feature |
+| --- | --- | --- |
+| [Base colour, sprites and decals](#rgba8-to-bc7) | `ImageView::rgba8` → `encode` with `Format::Bc7` or `Format::Bc3` | Default |
+| [Opaque colour or one-bit cutouts](#choosing-an-alpha-policy) | `Format::Bc1`, optionally `AlphaPolicy::PunchThrough` | Default |
+| [Roughness, metalness and masks](#single-channel-to-bc4) | `ImageView::r8` → `Format::Bc4` | Default |
+| [Normal map XY](#normal-map-to-bc5) | `ImageView::rg8` → `Format::Bc5` | Default |
+| [HDR environment maps](#hdr-rgb-to-bc6h) | `HdrImageView::rgb_f32` → `encode_hdr` with `Format::Bc6hUf16` | Default |
+| [Reuse an output buffer](#usage) | `encoded_len` and `encode_into` or `encode_hdr_into` | Default |
+| [Encode byte images with Rayon](#cargo-features) | `encode_parallel` or `encode_into_parallel` | `parallel` |
+| [Keep zero alpha exact in UI cutouts](#exact-transparent-texels-in-bc7) | `Format::Bc7` with `AlphaPolicy::PreserveZeroAlpha` | Default |
+| [Apply a fixed alpha cutoff to foliage mips](#alpha-tested-bc7-mip-chains) | `AlphaCoverage` and BC7 `AlphaPolicy::PreserveAlphaTest` | Default |
+| [Export a cutout as DDS](#export-a-cutout-as-dds) | `bc7_dds` example with `encode_into` | Default |
 
 ## Install
 
-Requires Rust 1.98 or later (MSRV).
+Use Rust 1.98 or later. `PreserveZeroAlpha`, `PreserveAlphaTest` and
+`AlphaCoverage` require version 0.2.5 or later.
 
 ```toml
 [dependencies]
-texture-compressor = "0.2"
+texture-compressor = "0.2.5"
 ```
 
-The default features are `std` and `simd`. Unsafe code is confined to the
-private, audited SIMD module; its safety arguments are in
-[`src/bc7_simd/SAFETY.md`](src/bc7_simd/SAFETY.md). Disabling default features
-builds an unsafe-free, scalar `no_std` library that requires `alloc`.
-The optional `parallel` feature provides encoding through the current Rayon
-pool. The `simd-diagnostics` feature enables a process-local backend override
-for testing.
-
-With `std`, x86 SIMD dispatch checks SSE4.1/AVX2 at runtime. Without `std`,
-SIMD dispatch uses compile-time target features. AArch64 NEON and WebAssembly
-simd128 also require compile-time target features; unsupported targets use
-the scalar implementation.
+To try this checkout from a neighbouring project, use
+`texture-compressor = { path = "../texture-compressor" }` in its dependencies.
 
 ## Usage
 
-Input strides are in bytes. Dimensions need not be multiples of four: encoding
-replicates edge texels to fill partial blocks. Output blocks are in row order.
+Decode the source image and generate any mip levels in your application.
+Encode each level separately. `ImageView` strides count bytes and
+`HdrImageView` strides count samples. Partial 4×4 blocks repeat the nearest
+edge texel.
+
+`encode` returns raw blocks in row order. Pack them into a texture container
+or copy them to your upload buffer using the required row pitch. To reuse
+storage, size the buffer with
+`encoded_len(format, width, height)?` and call
+`encode_into(image, &settings, &mut buffer)?`.
 
 ### RGBA8 to BC7
 
@@ -45,20 +55,151 @@ assert_eq!(blocks.len(), 16);
 # Ok::<(), texture_compressor::Error>(())
 ```
 
-BC7 treats alpha as straight (unassociated): colour error counts on every
-texel, including texels whose alpha is zero, because filtering, mipmapping or
-later premultiplication can still read that colour. For premultiplied input,
-or cutouts whose transparent texels are never filtered,
-`with_alpha(AlphaPolicy::IgnoreTransparentColour)` stops Balanced and Quality
-from scoring that colour (it may then decode black) and spends the precision
-on visible texels instead.
+### Choosing an alpha policy
 
-For UI cutouts and coverage masks, `with_alpha(AlphaPolicy::PreserveZeroAlpha)`
-keeps source alpha zero exact while retaining soft alpha and straight colour.
-Only blocks containing zero alpha use this constraint. They try a constrained
-mode 6 fit (sixteen alpha levels) and modes 4/5 with separate colour/alpha
-selectors. Other blocks use the ordinary fit; nonzero alpha remains lossy.
-Opaque blocks and blocks without either alpha extreme retain the normal search.
+`Settings::new` uses `AlphaPolicy::Opaque`. This makes BC1 opaque. BC3 and
+BC7 still encode straight alpha and score RGB even where alpha is zero.
+Keep this default when filtering can sample hidden colour.
+
+- For one-bit BC1 cutouts, add
+  `.with_alpha(AlphaPolicy::PunchThrough { threshold: 128 })`.
+  Texels with alpha below 128 become transparent.
+- For BC7 with premultiplied input or unfiltered cutouts, use
+  `.with_alpha(AlphaPolicy::IgnoreTransparentColour)` when hidden RGB
+  can be discarded. Balanced and Quality then skip that colour in the fit.
+  Fast still scores every texel.
+
+### Exact transparent texels in BC7
+
+For UI cutouts and masks, opt in with `PreserveZeroAlpha`.
+Every source texel with alpha zero decodes to alpha zero. Blocks with no such
+texel produce the same bytes as the default. Other formats reject this
+policy with `Error::UnsupportedPolicy`.
+
+The decode check below uses `bcdec_rs = "0.2"` as a dev dependency.
+
+```rust
+use texture_compressor::{encode, AlphaPolicy, Effort, Format, ImageView, Settings};
+
+let mut rgba = [255u8; 4 * 4 * 4];
+rgba[3] = 0; // transparent white
+rgba[7] = 128; // soft edge
+let image = ImageView::rgba8(&rgba, 4, 4, 16)?;
+let settings = Settings::new(Format::Bc7, Effort::Balanced)
+    .with_alpha(AlphaPolicy::PreserveZeroAlpha);
+let block = encode(image, &settings)?;
+let mut decoded = [0; 64];
+bcdec_rs::bc7(&block, &mut decoded, 16); // independent decoder, a dev dependency
+assert_eq!(decoded[3], 0);
+# Ok::<(), texture_compressor::Error>(())
+```
+
+This applies to individual decoded texels before filtering. Encode each mip
+with this policy to protect the zeros in that mip. Downsampling can change
+coverage, and filtered samples can mix in nonzero alpha. Nonzero alpha can
+round to zero. Colour under transparency still counts in the fit, but all
+colour and nonzero alpha remain lossy.
+
+Fast fits mode 6 with a zero endpoint and modes 4/5 with separate alpha
+selectors. Balanced and Quality first keep the ordinary result if it meets
+the constraint. Otherwise they try those constrained fits with additional
+refinement. The constraint can cost time or increase other channel errors.
+
+Run `cargo run --release --example bc7_cutout` for a decoded comparison of
+opaque, hard and soft diagonal edges at all three efforts. It reports changed
+zero-alpha texels and cutoff decisions at 128, peak absolute byte errors,
+root mean square errors including hidden RGB, and median serial throughput
+over five encodes of each generated 64×64 image. Decoding and allocation
+are outside the timed section.
+
+For example, on the generated soft edge at Quality, the default changed
+585 of 963 transparent texels. `PreserveZeroAlpha` changed none. Alpha
+RMSE over all texels increased from 2.41 to 2.52 on a 0–255 scale in that
+x86-64 run. Check the effect at your actual material cutoff too.
+
+### Alpha-tested BC7 mip chains
+
+For foliage and other cutouts rendered with a fixed
+inclusive byte threshold, use `AlphaPolicy::PreserveAlphaTest { threshold: 128 }`. Every
+texel passes `alpha >= 128` after BC7 decoding exactly when it passed before
+encoding. Source zeros still decode to zero. This also works for a single
+image and any other byte cutoff, including 1 and 255. A cutoff of zero
+passes everything and gives the same bytes as `PreserveZeroAlpha`.
+
+Filtering a mip can already change how many texels pass. To compensate,
+measure the base once with `AlphaCoverage::from_base`, adjust each smaller
+level before encoding and use the matching `policy()` for all levels.
+
+```rust
+use texture_compressor::{encode, AlphaCoverage, Effort, Format, ImageView, Settings};
+
+// Three of eight base texels pass the cutoff.
+let mut rgba = [255u8; 8 * 4];
+rgba[3] = 253; // The rounded left box average is (253 + 255 + 0 + 0) / 4.
+for p in rgba.chunks_exact_mut(4).skip(3) {
+    p[3] = 0;
+}
+let base = ImageView::rgba8(&rgba, 4, 2, 16)?;
+let coverage = AlphaCoverage::from_base(base, 128)?;
+let settings = Settings::new(Format::Bc7, Effort::Balanced)
+    .with_alpha(coverage.policy());
+let base_blocks = encode(base, &settings)?;
+
+// A 2x1 box-filtered mip. Both samples currently fail.
+// The nearest representation of 3/8 here is one passing texel.
+let mut mip = [255, 255, 255, 127, 255, 255, 255, 64];
+assert_eq!(coverage.adjust_mip(&mut mip, 2, 1, 8)?, 1);
+assert_eq!([mip[3], mip[7]], [128, 64]);
+let mip_blocks = encode(ImageView::rgba8(&mip, 2, 1, 8)?, &settings)?;
+# Ok::<(), texture_compressor::Error>(())
+```
+
+Generate each mip from the original or an unadjusted level. Use straight
+RGBA8. The helper allocates no memory and leaves RGB and row padding alone.
+It rounds the base fraction times the mip size to the nearest count (ties
+up), capped at the available nonzero texels for positive thresholds.
+It changes only the closest alphas that must cross, moving them to the
+cutoff or one byte below it. Ties are spread evenly in row-major order.
+Sparse features can vanish at low resolutions. The guarantee covers the
+whole image's count and the adjusted texels' decoded decisions. Individual
+shapes, other cutoffs and filtered GPU samples can still change.
+
+Opaque blocks keep the ordinary BC7 bytes. Balanced keeps its ordinary
+result when it satisfies the mask. For a nonzero threshold, Quality
+also refines alpha endpoints in modes 4, 5 and 6 on blocks spanning
+the cutoff. This pass keeps the chosen RGB and selector bits, preserves
+the exact texel mask and rejects any increase in the block's squared
+alpha error. It favours fits that keep the cutoff in the same place
+between adjacent texels. The search sees one block at one mip level.
+Bilinear or trilinear sampling can still change more cutoff decisions
+than the default on some textures. Check your material at its intended
+viewing distances.
+
+The constrained search can cost time or increase RGB and alpha errors
+relative to the default policy. Other formats reject this policy.
+
+Run `cargo run --release --example bc7_mips` for two generated cutouts,
+including a sparse grass texture. It independently decodes every level
+from 97×65 through 1×1 and reports both passing counts and changed decisions.
+
+### Export a cutout as DDS
+
+Run the example from the crate directory. The first command creates a 96×64
+fern. The second reads your own tightly packed, linear RGBA8 file with
+straight alpha. Both create a new file and refuse to overwrite it.
+
+```sh
+cargo run --release --example bc7_dds -- fern.dds
+cargo run --release --example bc7_dds -- leaves.dds leaves.rgba 1024 512
+```
+
+The example accepts top-level dimensions that are multiples of four from
+4 through 16384. It box-filters each level from the source, adjusts coverage
+at 128 and calls `encode_into` for every level through 1×1. It independently
+decodes the blocks to check each texel's cutoff decision and zero alpha
+before writing a 2D BC7_UNORM DDS with a DX10 header. The box filter averages
+each channel separately. For assets that need colour dilation or an sRGB
+conversion, perform those steps in your pipeline.
 
 ### Single channel to BC4
 
@@ -75,7 +216,7 @@ assert_eq!(blocks.len(), 8);
 ### Normal map to BC5
 
 Store the normal's X and Y components as unsigned R and G bytes. Reconstruct Z
-when sampling the texture; the encoder performs no normal-vector conversion.
+when sampling the texture. Prepare the XY values before encoding.
 
 ```rust
 use texture_compressor::{encode, Effort, Format, ImageView, Settings};
@@ -89,7 +230,7 @@ assert_eq!(blocks.len(), 16);
 
 ### Bound BC4/BC5 peak byte error
 
-Call `Settings::with_bc45_fit(Bc45Fit::PeakBounded)` to opt in:
+For masks and normal maps, opt in with `Bc45Fit::PeakBounded`.
 
 ```rust
 use texture_compressor::{encode, Bc45Fit, Effort, Format, ImageView, Settings};
@@ -106,19 +247,34 @@ search or normal-angle guard. Quality searches for lower squared error without
 increasing that fit's maximum absolute byte error, using the preset's fit and a
 fixed endpoint neighborhood. The bound refers to the
 unsigned integer BC4 reconstruction, including replicated edge texels.
-It is relative to this range fit, rather than a universal bound against other
-encoders. BC5 additionally rejects a refinement if its worst reconstructed
-positive-Z normal angle increases relative to that range fit, using an integer
-score with twelve fractional coordinate bits. XY outside the unit disk uses
+The range fit supplies the reference for this bound. BC5 also rejects a
+refinement if its worst reconstructed positive-Z normal angle increases
+relative to that range fit, using an integer score with twelve fractional
+coordinate bits. XY outside the unit disk uses
 Z = 0 and normalized vectors. This does not bound mean angular error or promise
 angular quality against every other encoder. Quality trades extra encoding work
-for lower squared error within the byte-error and normal-angle bounds. BC4 and BC5 support it at every
-preset; BC1, BC3 and BC7 ignore it.
+for lower squared error within the byte-error and normal-angle bounds.
+BC4 and BC5 support it at every preset. BC1, BC3 and BC7 ignore it.
 
 `Settings::new` keeps `Bc45Fit::SquaredError`, preserving existing preset output.
-`Settings` is `#[non_exhaustive]`: build it with `Settings::new` plus
+Build the `#[non_exhaustive]` settings with `Settings::new` plus
 `with_alpha` and `with_bc45_fit`. `Format`, `Effort`, `AlphaPolicy`, `Bc45Fit`
 and `Error` are also `#[non_exhaustive]`, so matches on them need a wildcard arm.
+
+## Cargo features
+
+- Defaults are `std` and `simd`. With `std`, x86 dispatch checks SSE4.1 and
+  AVX2 at runtime. Without `std`, dispatch uses compile-time target features.
+  NEON on AArch64 and simd128 on WebAssembly also require compile-time support.
+  Unsupported targets use scalar encoding. The
+  [SIMD safety notes](src/bc7_simd/SAFETY.md) cover the private unsafe code.
+- For scalar `no_std` with `alloc`, set `default-features = false`. This build
+  forbids unsafe code in the crate.
+- Enable `parallel` for `encode_parallel` and `encode_into_parallel`.
+  They use the current Rayon pool and produce the same bytes as sequential
+  encoding for byte images.
+- Enable `simd-diagnostics` to select a supported backend for a test process
+  with `TEXENC_SIMD`. The `identity` example prints encoded bytes for comparison.
 
 ## Claims
 

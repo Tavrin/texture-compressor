@@ -1,6 +1,6 @@
 [package]
 name = "texture-compressor"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Deterministic BC1, BC3, BC4, BC5, BC6H and BC7 texture encoding for native and WebAssembly"
@@ -9,7 +9,7 @@ readme = "README.md"
 keywords = ["texture", "compression", "bc7", "no-std", "wasm"]
 categories = ["encoding", "graphics"]
 rust-version = "1.98"
-include = ["src/**", "tests/**", "examples/**", "tools/**", "build.rs", "README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+include = ["src/**", "tests/**", "examples/**", "tools/**", "build.rs", "README.md", "llms.txt", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
 
 [lib]
 path = "src/lib.rs"

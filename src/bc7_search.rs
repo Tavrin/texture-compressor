@@ -20,6 +20,7 @@ use super::*;
 // so that SIMD batches of four or eight never leave the arrays.
 struct Partitions {
     est: [(f32, f32); 64],
+    total: Moments,
     rows: [[Moments; 16]; 4],
     zero: [Moments; PARTITION_LANES],
     one: [Moments; PARTITION_LANES],
@@ -60,6 +61,7 @@ impl Partitions {
         });
         let mut data = Self {
             est: [(0.0, 0.0); 64],
+            total,
             rows,
             zero,
             one,
@@ -88,23 +90,29 @@ impl Partitions {
     ) -> [Pair; 2] {
         let subsets = self.subsets::<CH>(partition);
         [0, 1].map(|s| {
-            let m = &subsets[s].m;
-            let n = m[0];
-            let mut mean = [0.0; 4];
-            let mut cov = [[0.0; 4]; 4];
-            let mut k = 1 + CH;
-            for c in 0..CH {
-                mean[c] = m[1 + c] as f32 / n as f32;
-                for e in c..CH {
-                    let v = (n * m[k] - m[1 + c] * m[1 + e]) as f32;
-                    cov[c][e] = v;
-                    cov[e][c] = v;
-                    k += 1;
-                }
-            }
+            let (mean, cov) = axis_moments::<CH>(&subsets[s]);
             axis_endpoints::<0, CH>(px, &reps[s], &mean, &cov)
         })
     }
+}
+
+// The covariance numerator is kept unscaled for the axis power iteration.
+fn axis_moments<const CH: usize>(moments: &Moments) -> ([f32; 4], [[f32; 4]; 4]) {
+    let m = &moments.m;
+    let n = m[0];
+    let mut mean = [0.0; 4];
+    let mut cov = [[0.0; 4]; 4];
+    let mut k = 1 + CH;
+    for c in 0..CH {
+        mean[c] = m[1 + c] as f32 / n as f32;
+        for e in c..CH {
+            let v = (n * m[k] - m[1 + c] * m[1 + e]) as f32;
+            cov[c][e] = v;
+            cov[e][c] = v;
+            k += 1;
+        }
+    }
+    (mean, cov)
 }
 
 // `best_partitions` for modes 3 (4 selector levels) and 1 (8 levels) in one
@@ -423,7 +431,11 @@ fn peak_choice(
     let mut pick = (peak, best);
     let tiers = [(finalist_limit, &finalists[..]), (wide, &look[..])];
     // Colour and alpha peaks of the winner; see `peak_groups_hold`.
-    let held = best.1.peaks(px);
+    let held = if protect_colour {
+        best.1.peaks(px)
+    } else {
+        [0; 2]
+    };
     for (limit, list) in tiers {
         for &(err, cand) in list.iter().flatten() {
             if err > limit {
@@ -795,7 +807,7 @@ impl Search {
 }
 
 #[derive(Clone, Copy)]
-enum Cand {
+pub(super) enum Cand {
     Six(Fit),
     Dual {
         mode: usize,
@@ -830,6 +842,32 @@ impl Cand {
             Cand::Two { mode, partition, s } => pack2(mode, partition, s),
             Cand::Three { partition, s } => pack3(partition, s),
         }
+    }
+
+    /// The final quality pass only adjusts alpha. Existing search scores
+    /// and mode ordering are left intact, including the legal fallback.
+    pub(super) fn pack_cutout(mut self, px: &Block, threshold: u8, quality: bool) -> [u8; 16] {
+        if quality && threshold != 0 {
+            match &mut self {
+                Self::Six(f) => cutoff::polish(px, threshold, f, 3, P6, &L4),
+                Self::Dual {
+                    mode,
+                    rotation,
+                    sel,
+                    color,
+                    alpha,
+                } => {
+                    let (cp, cl, ap, al) = dual_layout(*mode, *sel);
+                    if *rotation == 0 {
+                        cutoff::polish(px, threshold, alpha, 3, ap, al);
+                    } else {
+                        cutoff::polish(px, threshold, color, *rotation - 1, cp, cl);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.pack()
     }
 
     /// The decoded texels, from the dequantized endpoints and selectors that
@@ -1009,33 +1047,17 @@ struct DualEstimates {
     cov: [[f32; 4]; 4],
 }
 
-fn dual_estimates(px: &Block, reps: &Reps) -> DualEstimates {
-    let mut n = 0i32;
-    let mut s = [0i32; 4];
-    let mut prod = [[0i32; 4]; 4];
-    for (i, count) in reps.iter() {
-        n += count;
-        for c in 0..4 {
-            let x = i32::from(px[i][c]);
-            s[c] += x * count;
-            for e in c..4 {
-                prod[c][e] += x * i32::from(px[i][e]) * count;
-            }
-        }
-    }
-    let nf = n as f32;
-    let mut cov = [[0f32; 4]; 4];
-    let mut raw_cov = cov;
-    for c in 0..4 {
-        for e in c..4 {
-            let raw = (n * prod[c][e] - s[c] * s[e]) as f32;
-            raw_cov[c][e] = raw;
-            raw_cov[e][c] = raw;
-            let v = raw / nf;
-            cov[c][e] = v;
-            cov[e][c] = v;
-        }
-    }
+// The opaque search already accumulated all RGB products for partition
+// ranking. Constant alpha contributes exactly zero covariance with each
+// channel, even after rotation.
+fn opaque_dual_estimates(total: &Moments) -> DualEstimates {
+    let (mut mean, raw_cov) = axis_moments::<3>(total);
+    mean[3] = 255.0;
+    rotation_estimates(mean, raw_cov, total.m[0] as f32)
+}
+
+fn rotation_estimates(mean: [f32; 4], raw_cov: [[f32; 4]; 4], nf: f32) -> DualEstimates {
+    let cov = raw_cov.map(|row| row.map(|v| v / nf));
     let step = |levels: f32| 1.0 / ((levels - 1.0) * (levels - 1.0));
     let mut out = [[0f32; 3]; 4];
     for (r, slot) in out.iter_mut().enumerate() {
@@ -1077,7 +1099,7 @@ fn dual_estimates(px: &Block, reps: &Reps) -> DualEstimates {
     }
     DualEstimates {
         error: out,
-        mean: s.map(|v| v as f32 / nf),
+        mean,
         cov: raw_cov,
     }
 }
@@ -1222,7 +1244,7 @@ fn restore_color(mut color: Fit, rotation: usize, compact: bool, value: u8) -> F
     color
 }
 
-fn scalar_targets(px: &Block, reps: &Reps) -> Pair {
+pub(super) fn scalar_targets(px: &Block, reps: &Reps) -> Pair {
     let mut t = [[0; 4]; 2];
     t[0][3] = 255;
     for (i, _) in reps.iter() {
@@ -1621,12 +1643,12 @@ pub(crate) fn encode_with(px: &Block, cfg: &Search) -> [u8; 16] {
     }
 }
 
-pub(super) fn preserving_zero_alpha(px: &Block, cfg: &Search) -> Option<[u8; 16]> {
+pub(super) fn preserving_alpha(px: &Block, cfg: &Search, threshold: u8) -> Option<[u8; 16]> {
     let candidate = search(px, cfg).1;
     px.iter()
         .zip(candidate.decode())
-        .all(|(source, decoded)| source[3] != 0 || decoded[3] == 0)
-        .then(|| candidate.pack())
+        .all(|(source, decoded)| alpha_matches(source[3], decoded[3], threshold))
+        .then(|| candidate.pack_cutout(px, threshold, cfg.quality))
 }
 
 // The best candidate found for a block and its exact decoded error.
@@ -1638,35 +1660,26 @@ fn search_seeded(px: &Block, cfg: &Search, seed: Option<Fit>) -> (u32, Cand) {
     if px.iter().any(|p| p[3] != 255) {
         return visible_search(px, cfg);
     }
-    // The early return above routes every nonopaque block separately.
-    let opaque = true;
     let reps = Reps::distinct(px);
     // The preset's ceiling, fixed before any allowance is chosen.
     let mut work = Work(cfg.budget);
     let n = reps.len as u32;
-    let mut m6 = if opaque {
-        seed.unwrap_or_else(|| fit::<0, 3>(px, &reps, P6, &L4, 1, 0, true))
-    } else {
-        fit::<0, 4>(px, &reps, P6, &L4, 1, 0, false)
-    };
-    if opaque {
-        m6.d[0][3] = 255;
-        m6.d[1][3] = 255;
-    }
+    let mut m6 = seed.unwrap_or_else(|| fit::<0, 3>(px, &reps, P6, &L4, 1, 0, true));
+    m6.d[0][3] = 255;
+    m6.d[1][3] = 255;
     // Freeze the allowance from the seed, before subsequent improvements.
     // No candidate may expand it because the remaining error is large.
-    let units = crate::budget::difficulty(px, m6.err, if opaque { 3 } else { 4 }, None);
+    let units = crate::budget::difficulty(px, m6.err, 3, None);
     if units == 0 {
         return (0, Cand::Six(m6));
     }
     // Precision is most useful when the block has few colours or its
     // colour variation lies in a smaller channel space. These tests use
     // only source structure, independently of the current winning mode.
-    let constant_channel = (0..3).any(|c| px.iter().all(|p| p[c] == px[0][c]));
     let grey = px.iter().all(|p| p[0] == p[1] && p[1] == p[2]);
-    let detail = constant_channel || grey;
     let low = core::array::from_fn::<_, 3, _>(|c| px.iter().map(|p| p[c]).min().unwrap());
     let high = core::array::from_fn::<_, 3, _>(|c| px.iter().map(|p| p[c]).max().unwrap());
+    let detail = grey || (0..3).any(|c| low[c] == high[c]);
     let saturated = high.iter().any(|&v| v <= 16) && (0..3).any(|c| high[c] - low[c] >= 32);
     // Sparse ramps and gradients with a near-zero channel need endpoint
     // precision even when their seed residual earns only one search unit.
@@ -1720,35 +1733,9 @@ fn search_seeded(px: &Block, cfg: &Search, seed: Option<Fit>) -> (u32, Cand) {
     if !work.take(reserve) {
         reserve = 0;
     }
-    if opaque {
-        let charge = improve_work(n, cfg.refine_iters, cfg.refine_rounds);
-        if work.take(charge) {
-            let passes = improve::<0, 3>(
-                px,
-                &reps,
-                &mut m6,
-                P6,
-                &L4,
-                cfg.refine_iters,
-                cfg.refine_rounds,
-                true,
-            );
-            work.refund(charge, passes * n);
-        }
-        if work.take(8 * n * cfg.axis_rounds as u32) {
-            axis_search::<0, 3>(px, &reps, &mut m6, &L4, 2, cfg.axis_rounds);
-        }
-    } else {
-        parity::<0, 4>(
-            px,
-            &reps,
-            &mut m6,
-            P6,
-            &L4,
-            cfg.refine_iters,
-            cfg.pbit_tries,
-        );
-        improve::<0, 4>(
+    let charge = improve_work(n, cfg.refine_iters, cfg.refine_rounds);
+    if work.take(charge) {
+        let passes = improve::<0, 3>(
             px,
             &reps,
             &mut m6,
@@ -1756,13 +1743,15 @@ fn search_seeded(px: &Block, cfg: &Search, seed: Option<Fit>) -> (u32, Cand) {
             &L4,
             cfg.refine_iters,
             cfg.refine_rounds,
-            false,
+            true,
         );
+        work.refund(charge, passes * n);
     }
-    if opaque {
-        m6.d[0][3] = 255;
-        m6.d[1][3] = 255;
+    if work.take(8 * n * cfg.axis_rounds as u32) {
+        axis_search::<0, 3>(px, &reps, &mut m6, &L4, 2, cfg.axis_rounds);
     }
+    m6.d[0][3] = 255;
+    m6.d[1][3] = 255;
     let mut best_err = m6.err;
     let mut best = Cand::Six(m6);
     let mut finalists: Finalists = [None; 8];
@@ -1783,17 +1772,16 @@ fn search_seeded(px: &Block, cfg: &Search, seed: Option<Fit>) -> (u32, Cand) {
     // of mode 0. One ranking orders them; rough fits run best first
     // while breadth lasts. Rotation 0 of an opaque block keeps alpha in the
     // scalar slot, where mode 5 is exact, so mode 4 skips it.
-    let alpha_varies = false;
-    let flat_extreme_alpha = opaque || (!alpha_varies && px[0][3] == 0);
-    let est = dual_estimates(px, &reps);
+    let flat_extreme_alpha = true;
     let partitions = Partitions::new::<3>(px);
+    let est = opaque_dual_estimates(&partitions.total);
     let mut plan = Ranking::<ROUGH_SLOTS>::default();
     for (mode, count) in [(5usize, cfg.duals[0]), (4, cfg.duals[1])] {
         // Four rotations, or three rotations with two index selections.
         let mut options = Ranking::<6>::default();
         for rotation in 0..4 {
             for slot in if mode == 5 { 0..1 } else { 1..3 } {
-                if mode == 4 && rotation == 0 && !alpha_varies {
+                if mode == 4 && rotation == 0 {
                     continue;
                 }
                 options.insert(
@@ -2069,14 +2057,16 @@ fn visible_search(source: &Block, cfg: &Search) -> (u32, Cand) {
         alpha_weight: 1,
         colour_weight: COLOUR_WEIGHT,
     });
-    let mut m6 = fit::<0, 4>(px, &reps, P6, &L4, 1, 0, false);
+    let moments = objective::moments::<0, 4>(px, &reps);
+    let seed = objective::project::<0, 4>(px, &reps, &moments);
+    let mut m6 = objective::rough_with::<0, 4>(px, &reps, &seed, P6, &L4, 1, false, u32::MAX);
     let units = objective::difficulty(px, &reps, m6.err);
     if units == 0 {
         return (0, Cand::Six(m6));
     }
     let mut work = Work(cfg.budget);
     let n = reps.len as u32;
-    let lens = |masks: &[u16]| -> u32 { masks.iter().map(|&m| reps.masked(m).len as u32).sum() };
+    let lens = |masks: &[u16]| -> u32 { masks.iter().map(|&m| reps.masked_len(m) as u32).sum() };
     let mut local = cfg.for_block(units);
     if !cfg.quality {
         // Cutout colour depends on the dual-stream rotation and index
@@ -2125,8 +2115,9 @@ fn visible_search(source: &Block, cfg: &Search) -> (u32, Cand) {
         let pixels = px.map(|p| map.map(|c| p[c]));
         let mut r = reps;
         r.objective.as_mut().unwrap().alpha = map.iter().position(|&c| c == 3).unwrap() as u8;
-        let (res, var) = objective::estimate::<0, 3>(&pixels, &r);
-        let (_, mut scalar) = objective::estimate::<3, 4>(&pixels, &r);
+        let stats = moments.rotated(map);
+        let (res, var) = stats.estimate::<0, 3>();
+        let (_, mut scalar) = stats.estimate::<3, 4>();
         if rotation == 0 && VISIBLE_EXTREME_ALPHA {
             scalar *= alpha_steps;
         }
@@ -2135,11 +2126,14 @@ fn visible_search(source: &Block, cfg: &Search) -> (u32, Cand) {
             res + var / 9.0 + scalar / 49.0,
             res + var / 49.0 + scalar / 9.0,
         ];
-        (pixels, r)
+        (pixels, r, stats)
     });
+    // The two mode-4 layouts and mode 5 share each rotation's targets.
+    // Charge the original search budget even on a cache hit.
+    let mut targets = [None; 4];
     let mut tried = [[false; 3]; 4];
     let mut kept: [Option<RankedDual>; 2] = [None; 2];
-    let mixed_alpha = px.iter().any(|p| p[3] != px[0][3]);
+    let mixed_alpha = low != high;
     // One extra alpha champion across already fitted dual candidates. It is
     // refined only if distinct from both retained mode winners.
     let mut alpha_frontier: Option<((u32, u32), RankedDual)> = None;
@@ -2148,9 +2142,7 @@ fn visible_search(source: &Block, cfg: &Search) -> (u32, Cand) {
             let mut pick: Option<(f32, usize, usize)> = None;
             for r in 0..4 {
                 for slot in if mode == 5 { 0..1 } else { 1..3 } {
-                    if tried[r][slot]
-                        || (mode == 4 && r == 0 && px.iter().all(|p| p[3] == px[0][3]))
-                    {
+                    if tried[r][slot] || (mode == 4 && r == 0 && !mixed_alpha) {
                         continue;
                     }
                     if pick.is_none_or(|p| estimates[r][slot] < p.0) {
@@ -2171,9 +2163,14 @@ fn visible_search(source: &Block, cfg: &Search) -> (u32, Cand) {
             }
             tried[rotation][slot] = true;
             let sel = slot.saturating_sub(1);
-            let (p, r) = &rotated[rotation];
-            let targets = [axis_targets::<0, 3>(p, r), axis_targets::<3, 4>(p, r)];
-            let (color, alpha) = dual_fit(p, r, &targets, mode, sel, iters, false);
+            let (p, r, stats) = &rotated[rotation];
+            let t = targets[rotation].get_or_insert_with(|| {
+                [
+                    objective::project::<0, 3>(p, r, stats),
+                    axis_targets::<3, 4>(p, r),
+                ]
+            });
+            let (color, alpha) = dual_fit(p, r, t, mode, sel, iters, false);
             let err = color.err + alpha.err;
             if mixed_alpha {
                 let ac = usize::from(r.objective.unwrap().alpha);
@@ -2205,7 +2202,7 @@ fn visible_search(source: &Block, cfg: &Search) -> (u32, Cand) {
     for (_, mode, rotation, sel, mut color, mut alpha) in kept.into_iter().flatten().chain(extra) {
         let charge = 2 * improve_work(n, cfg.refine_iters, cfg.refine_rounds);
         if work.take(charge) {
-            let (p, r) = &rotated[rotation];
+            let (p, r, _) = &rotated[rotation];
             let passes = refine_dual(p, r, mode, sel, &mut color, &mut alpha, cfg, false);
             work.refund(charge, passes * n);
         }
@@ -2246,18 +2243,25 @@ fn visible_search(source: &Block, cfg: &Search) -> (u32, Cand) {
         for &(_, partition) in &best_partitions(&estimates, levels, count)[..count] {
             let mask = MASKS2[partition][0];
             let r = [reps.masked(!mask), reps.masked(mask)];
-            let k = lens(&[!mask, mask]);
+            let k = (r[0].len + r[1].len) as u32;
             if !work.take(axis_work(k) + rough_work(k, cfg.rough_iters)) {
                 break;
             }
-            let s = r.map(|r| {
+            let fit_subset = |r: &Reps| {
                 let t = if mode == 7 {
-                    axis_targets::<0, 4>(px, &r)
+                    axis_targets::<0, 4>(px, r)
                 } else {
-                    axis_targets::<0, 3>(px, &r)
+                    axis_targets::<0, 3>(px, r)
                 };
-                rough(px, &r, &t, mode, false, cfg.rough_iters, u32::MAX)
-            });
+                rough(px, r, &t, mode, false, cfg.rough_iters, u32::MAX)
+            };
+            // Only a completed fit bounds the sum. An initial selector
+            // error could still fall during the least-squares passes.
+            let first = fit_subset(&r[0]);
+            if first.err >= limit {
+                continue;
+            }
+            let s = [first, fit_subset(&r[1])];
             let err = s[0].err + s[1].err;
             if err < limit {
                 limit = err;
@@ -2744,6 +2748,33 @@ mod tests {
         }
     }
 
+    // Independent four-channel accumulation over distinct colours.
+    fn direct_rotation_estimates(px: &Block, reps: &Reps) -> DualEstimates {
+        let mut n = 0i32;
+        let mut s = [0i32; 4];
+        let mut prod = [[0i32; 4]; 4];
+        for (i, count) in reps.iter() {
+            n += count;
+            for c in 0..4 {
+                let x = i32::from(px[i][c]);
+                s[c] += x * count;
+                for e in c..4 {
+                    prod[c][e] += x * i32::from(px[i][e]) * count;
+                }
+            }
+        }
+        let nf = n as f32;
+        let mut raw_cov = [[0f32; 4]; 4];
+        for c in 0..4 {
+            for e in c..4 {
+                let raw = (n * prod[c][e] - s[c] * s[e]) as f32;
+                raw_cov[c][e] = raw;
+                raw_cov[e][c] = raw;
+            }
+        }
+        rotation_estimates(s.map(|v| v as f32 / nf), raw_cov, nf)
+    }
+
     #[test]
     fn cached_rotation_moments_preserve_axis_targets() {
         let mut state = 0x394b_2c17u32;
@@ -2761,7 +2792,20 @@ mod tests {
                 }
             }
             let reps = Reps::distinct(&px);
-            let stats = dual_estimates(&px, &reps);
+            let stats = direct_rotation_estimates(&px, &reps);
+            if case % 2 == 0 {
+                let partitions = Partitions::new::<3>(&px);
+                let cached = opaque_dual_estimates(&partitions.total);
+                assert_eq!(cached.mean.map(f32::to_bits), stats.mean.map(f32::to_bits));
+                assert_eq!(
+                    cached.cov.map(|r| r.map(f32::to_bits)),
+                    stats.cov.map(|r| r.map(f32::to_bits))
+                );
+                assert_eq!(
+                    cached.error.map(|r| r.map(f32::to_bits)),
+                    stats.error.map(|r| r.map(f32::to_bits))
+                );
+            }
             for rotation in 0..4 {
                 let mut map = [0, 1, 2, 3];
                 let mut rotated = px;

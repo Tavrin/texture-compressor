@@ -43,8 +43,8 @@ pub enum Effort {
     /// including three-subset modes, and extra endpoint refinement.
     Quality,
 }
-/// Alpha handling; punch-through is supported only for BC1 and
-/// [`AlphaPolicy::IgnoreTransparentColour`] only for BC7.
+/// Alpha handling for the selected format. Incompatible policies return
+/// [`Error::UnsupportedPolicy`] when encoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AlphaPolicy {
@@ -53,7 +53,7 @@ pub enum AlphaPolicy {
     /// every texel, including texels whose alpha is zero, because filtering,
     /// mipmapping or later premultiplication can still read that colour.
     Opaque,
-    /// Encode BC1 texels below the threshold as transparent.
+    /// BC1 only. Encode texels below the threshold as transparent.
     PunchThrough {
         /// Alpha values strictly below this byte are transparent.
         threshold: u8,
@@ -67,11 +67,23 @@ pub enum AlphaPolicy {
     /// alpha; Fast scores every texel either way. Output equals the BC7
     /// output of release 0.2.1, which behaved this way by default.
     IgnoreTransparentColour,
-    /// BC7 only: preserve source alpha zero exactly. Only blocks containing
-    /// zero alpha use the constrained fit; other blocks use the ordinary fit.
-    /// Soft alpha and straight colour, including hidden colour, remain lossy.
-    /// Constrained blocks try mode 6 and independent colour/alpha modes 4/5.
+    /// BC7 only. Every input texel with zero alpha decodes to zero alpha.
+    /// Other alpha values and straight colour, including hidden colour, are
+    /// lossy. Blocks without zero alpha keep the default encoded bytes.
+    ///
+    /// The guarantee applies to decoded texels of each input image. It does
+    /// not extend to filtered samples or preserve coverage between mip levels.
+    /// Encode each mip with this policy to protect its own zero-alpha texels.
     PreserveZeroAlpha,
+    /// BC7 only. Preserve every texel's `alpha >= threshold` result and
+    /// decode every zero alpha as zero. Threshold zero passes all texels.
+    /// Colour and nonzero alpha remain lossy. Filtering can change coverage.
+    ///
+    /// Use [`AlphaCoverage`] to adjust the passing count across mip levels.
+    PreserveAlphaTest {
+        /// Inclusive cutoff in the range 0 through 255.
+        threshold: u8,
+    },
 }
 /// Endpoint objective for unsigned BC4 and BC5 channels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -280,8 +292,8 @@ pub fn encode(image: ImageView<'_>, settings: &Settings) -> Result<Vec<u8>, Erro
 /// Encode into the first [`encoded_len`] bytes of `out`, leaving the rest untouched.
 ///
 /// Uses the channel mapping and edge replication described by [`encode`].
-/// Returns [`Error::UnsupportedPolicy`] for incompatible channels or a
-/// punch-through policy outside BC1, [`Error::ShortOutput`] for insufficient
+/// Returns [`Error::UnsupportedPolicy`] for incompatible channels or alpha
+/// policies, [`Error::ShortOutput`] for insufficient
 /// output space, or [`Error::Overflow`] for an unrepresentable output size.
 pub fn encode_into(image: ImageView<'_>, settings: &Settings, out: &mut [u8]) -> Result<(), Error> {
     let (bw, len) = validate(image, settings, out.len())?;
@@ -342,9 +354,9 @@ fn validate(
         || match settings.alpha {
             AlphaPolicy::Opaque => false,
             AlphaPolicy::PunchThrough { .. } => settings.format != Format::Bc1,
-            AlphaPolicy::IgnoreTransparentColour | AlphaPolicy::PreserveZeroAlpha => {
-                settings.format != Format::Bc7
-            }
+            AlphaPolicy::IgnoreTransparentColour
+            | AlphaPolicy::PreserveZeroAlpha
+            | AlphaPolicy::PreserveAlphaTest { .. } => settings.format != Format::Bc7,
         }
     {
         return Err(Error::UnsupportedPolicy);
@@ -443,6 +455,8 @@ mod bc1;
 mod bc4;
 mod bc7;
 mod budget;
+mod coverage;
+pub use coverage::AlphaCoverage;
 
 mod bc6h;
 mod hdr;

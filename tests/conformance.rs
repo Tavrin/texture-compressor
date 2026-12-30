@@ -257,10 +257,14 @@ fn parallel_matches_serial_across_shapes_and_pools() {
                     AlphaPolicy::Opaque,
                     AlphaPolicy::PunchThrough { threshold: 128 },
                     AlphaPolicy::IgnoreTransparentColour,
+                    AlphaPolicy::PreserveZeroAlpha,
+                    AlphaPolicy::PreserveAlphaTest { threshold: 128 },
                 ] {
                     let supported = match alpha {
                         AlphaPolicy::PunchThrough { .. } => format == Format::Bc1,
-                        AlphaPolicy::IgnoreTransparentColour => format == Format::Bc7,
+                        AlphaPolicy::IgnoreTransparentColour
+                        | AlphaPolicy::PreserveZeroAlpha
+                        | AlphaPolicy::PreserveAlphaTest { .. } => format == Format::Bc7,
                         _ => true,
                     };
                     if !supported {

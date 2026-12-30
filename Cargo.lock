@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "texture-compressor"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "bcdec_rs",
  "intel_tex_2",

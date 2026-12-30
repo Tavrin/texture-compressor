@@ -1,6 +1,39 @@
 # Changelog
 
-## [Unreleased]
+## [0.2.5]
+
+2026-12-30
+
+### Added
+
+- BC7 can preserve every decoded texel's inclusive alpha test with
+  `AlphaPolicy::PreserveAlphaTest { threshold }`. Use `AlphaCoverage` to
+  adjust the passing count of caller-filtered RGBA8 mip levels. The
+  `bc7_mips` example measures coverage and decision changes separately.
+  Quality considers alpha error at cutoff crossings inside a block while
+  keeping each decoded texel on the correct side. Filtered samples can
+  still cross the cutoff more often than with the default policy.
+  Existing settings keep their previous behavior.
+- BC7 now supports `Settings::with_alpha(AlphaPolicy::PreserveZeroAlpha)` at
+  all three effort levels. Zero-alpha texels decode with exactly zero alpha.
+  Colour and nonzero alpha remain lossy. Existing policies and blocks without
+  zero alpha retain their earlier bytes. See the `bc7_cutout` example for a
+  decoded comparison. Thanks to @rowanG077 for the original contribution
+  in [#11](https://github.com/Tavrin/texture-compressor/pull/11).
+- The `bc7_dds` example writes a BC7_UNORM DDS from a generated fern or
+  packed RGBA8 input. It verifies zero alpha and the cutoff at 128 on each
+  decoded mip before writing. These checks apply before texture sampling.
+
+### Changed
+
+- BC7 Balanced and Quality reuse colour statistics when ranking rotations
+  and partitions. The SIMD path uses an exact integer selector projection
+  and scores mode-6 seeds across opaque blocks in parallel. Search budgets,
+  selector tie-breaking and default settings are unchanged.
+- The `identity` example now covers mixed opaque and transparent blocks
+  with all BC7 alpha policies at all three efforts. For this fixture, x86-64
+  scalar, SSE4.1, AVX2 and WebAssembly SIMD128 produced identical bytes
+  before and after the opaque BC7 optimization.
 
 ## [0.2.4] - 2026-11-04
 

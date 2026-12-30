@@ -370,7 +370,8 @@ pub fn encode(px: &[[u8; 4]; 16], effort: Effort, policy: AlphaPolicy) -> [u8; 8
         // Validation admits only BC7 for the BC7 policy.
         AlphaPolicy::Opaque
         | AlphaPolicy::IgnoreTransparentColour
-        | AlphaPolicy::PreserveZeroAlpha => None,
+        | AlphaPolicy::PreserveZeroAlpha
+        | AlphaPolicy::PreserveAlphaTest { .. } => None,
         AlphaPolicy::PunchThrough { threshold } => Some(threshold),
     };
     let mut best = (u32::MAX, 0u16, 0u16, 0u32);

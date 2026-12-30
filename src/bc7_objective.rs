@@ -12,6 +12,11 @@ pub(super) struct Objective {
 
 impl Objective {
     #[inline]
+    pub(super) fn unit_weights(self) -> bool {
+        self.visible == u16::MAX && self.alpha_weight == 1 && self.colour_weight == 1
+    }
+
+    #[inline]
     pub fn weight(self, i: usize, c: usize) -> i32 {
         if c == usize::from(self.alpha) {
             i32::from(self.alpha_weight)
@@ -113,10 +118,18 @@ pub(super) fn select_scalar<const C0: usize, const C1: usize>(
     err
 }
 
+pub(super) struct ObservedMoments {
+    mean: [f32; 4],
+    cov: [[f32; 4]; 4],
+}
+
 // Missing observations have zero centred value. Each observed channel has
 // its own mean; cross moments use only jointly observed channels. This is a
 // positive semidefinite seed covariance, not an invented invisible colour.
-fn moments<const C0: usize, const C1: usize>(px: &Block, reps: &Reps) -> ([f32; 4], [[f32; 4]; 4]) {
+pub(super) fn moments<const C0: usize, const C1: usize>(
+    px: &Block,
+    reps: &Reps,
+) -> ObservedMoments {
     let o = reps.objective.unwrap();
     let alpha = usize::from(o.alpha);
     // Weights per class [colour, alpha]: colour channels share one per texel.
@@ -157,12 +170,23 @@ fn moments<const C0: usize, const C1: usize>(px: &Block, reps: &Reps) -> ([f32; 
             }
         }
     }
-    (mean, cov)
+    ObservedMoments { mean, cov }
 }
 
-pub(super) fn estimate<const C0: usize, const C1: usize>(px: &Block, reps: &Reps) -> (f32, f32) {
-    let (_, cov) = moments::<C0, C1>(px, reps);
-    principal::<C0, C1>(&cov)
+impl ObservedMoments {
+    // Rotating the alpha weight along with its channel leaves the terms of
+    // each sum unchanged. Keep both ordered cross terms: the two floating
+    // products with the multiplicity need not round the same way.
+    pub(super) fn rotated(&self, map: [usize; 4]) -> Self {
+        Self {
+            mean: map.map(|c| self.mean[c]),
+            cov: map.map(|c| map.map(|e| self.cov[c][e])),
+        }
+    }
+
+    pub(super) fn estimate<const C0: usize, const C1: usize>(&self) -> (f32, f32) {
+        principal::<C0, C1>(&self.cov)
+    }
 }
 
 // (Residual off the principal axis, principal variance) of a covariance.
@@ -440,6 +464,118 @@ impl SumTable {
 mod tests {
     use super::*;
 
+    fn block(state: &mut u32, trial: usize) -> Block {
+        let mut px = [[0; 4]; 16];
+        for i in 0..16 {
+            *state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            px[i] = if trial.is_multiple_of(3) && i >= 5 {
+                px[*state as usize % 5]
+            } else {
+                state.to_le_bytes()
+            };
+            if trial.is_multiple_of(5) {
+                px[i][3] = 128;
+            }
+        }
+        px
+    }
+
+    #[test]
+    fn nonopaque_cached_rotations_match_fresh_statistics_and_endpoints() {
+        let mut state = 0x7d91_269b;
+        let bits = |(a, b): (f32, f32)| (a.to_bits(), b.to_bits());
+        for trial in 0..128 {
+            let px = block(&mut state, trial);
+            let mut reps = Reps::distinct(&px);
+            reps.objective = Some(Objective {
+                visible: [u16::MAX, 0, 0x73c6, 0x8181][trial % 4],
+                alpha: 3,
+                alpha_weight: [1, 2, 4][(trial / 4) % 3],
+                colour_weight: [1, 2, 4][(trial / 12) % 3],
+            });
+            let full = moments::<0, 4>(&px, &reps);
+            for alpha in 0..4 {
+                let mut map = [0, 1, 2, 3];
+                map.swap(3, alpha);
+                let cached = full.rotated(map);
+                let mut rotated = px;
+                for p in &mut rotated {
+                    p.swap(3, alpha);
+                }
+                let mut r = reps;
+                r.objective.as_mut().unwrap().alpha = alpha as u8;
+                let vector = moments::<0, 3>(&rotated, &r);
+                let scalar = moments::<3, 4>(&rotated, &r);
+                assert_eq!(
+                    bits(cached.estimate::<0, 3>()),
+                    bits(vector.estimate::<0, 3>())
+                );
+                assert_eq!(
+                    bits(cached.estimate::<3, 4>()),
+                    bits(scalar.estimate::<3, 4>())
+                );
+                assert_eq!(
+                    project::<0, 3>(&rotated, &r, &cached),
+                    targets::<0, 3>(&rotated, &r)
+                );
+            }
+        }
+    }
+
+    fn check_unit_fit<const C0: usize, const C1: usize>(
+        px: &Block,
+        reps: &Reps,
+        prec: Prec,
+        lv: &Levels,
+    ) {
+        let t = targets::<C0, C1>(px, reps);
+        let mut fit = rough_with::<C0, C1>(px, reps, &t, prec, lv, 2, false, u32::MAX);
+        for idx in [fit.idx, [0; 16]] {
+            assert_eq!(
+                least_squares::<C0, C1>(px, reps, &idx, lv),
+                weighted_least_squares::<C0, C1>(px, reps, &idx, lv)
+            );
+        }
+
+        // Doubling every observation's weight forces the general solver,
+        // p-bit comparisons and polish. Starting at identical targets, each
+        // error doubles and every decision (including ties) must be identical.
+        let mut scaled = *reps;
+        let o = scaled.objective.as_mut().unwrap();
+        o.colour_weight = 2;
+        o.alpha_weight = 2;
+        let mut reference = rough_with::<C0, C1>(px, &scaled, &t, prec, lv, 2, false, u32::MAX);
+        assert_eq!(
+            polish::<C0, C1>(px, reps, &mut fit, prec, lv),
+            polish::<C0, C1>(px, &scaled, &mut reference, prec, lv)
+        );
+        assert_eq!(
+            (fit.err * 2, fit.d, fit.idx),
+            (reference.err, reference.d, reference.idx)
+        );
+    }
+
+    #[test]
+    fn nonopaque_unit_fits_match_weighted_across_rotations_and_subsets() {
+        let mut state = 0x1440_21c1;
+        for trial in 0..96 {
+            let px = block(&mut state, trial);
+            let mut reps = Reps::distinct(&px);
+            reps.objective = Some(Objective {
+                visible: u16::MAX,
+                alpha: (trial % 4) as u8,
+                alpha_weight: 1,
+                colour_weight: 1,
+            });
+            for r in [reps, reps.masked(0x6ab8), reps.masked(0x80)] {
+                check_unit_fit::<0, 4>(&px, &r, P6, &L4);
+                check_unit_fit::<0, 4>(&px, &r, P7, &L2);
+                check_unit_fit::<0, 3>(&px, &r, P1, &L3);
+                check_unit_fit::<3, 4>(&px, &r, P5A, &L2);
+            }
+        }
+    }
+
     // Every backend's partition rankings carry the scalar estimates' bits,
     // for any visibility, alpha range and colour weight the objective allows.
     #[test]
@@ -493,7 +629,6 @@ mod tests {
 }
 
 pub(super) fn targets<const C0: usize, const C1: usize>(px: &Block, reps: &Reps) -> Pair {
-    let (mean, cov) = moments::<C0, C1>(px, reps);
     let o = reps.objective.unwrap();
     // Use observed per-channel extrema for a scalar, including empty subsets.
     if C1 - C0 == 1 {
@@ -512,6 +647,15 @@ pub(super) fn targets<const C0: usize, const C1: usize>(px: &Block, reps: &Reps)
         }
         return t;
     }
+    project::<C0, C1>(px, reps, &moments::<C0, C1>(px, reps))
+}
+
+pub(super) fn project<const C0: usize, const C1: usize>(
+    px: &Block,
+    reps: &Reps,
+    ObservedMoments { mean, cov }: &ObservedMoments,
+) -> Pair {
+    let o = reps.objective.unwrap();
     let mut top = C0;
     for c in C0..C1 {
         if cov[c][c] > cov[top][top] {
@@ -591,6 +735,20 @@ pub(super) fn least_squares<const C0: usize, const C1: usize>(
     idx: &[u8; 16],
     lv: &Levels,
 ) -> Option<Pair> {
+    // When all observations have unit weight the two normal equations
+    // coincide, including the singular case. Reuse the integer SIMD sums.
+    if reps.objective.unwrap().unit_weights() {
+        return super::least_squares::<C0, C1>(px, reps, idx, lv);
+    }
+    weighted_least_squares::<C0, C1>(px, reps, idx, lv)
+}
+
+fn weighted_least_squares<const C0: usize, const C1: usize>(
+    px: &Block,
+    reps: &Reps,
+    idx: &[u8; 16],
+    lv: &Levels,
+) -> Option<Pair> {
     let o = reps.objective.unwrap();
     let alpha = usize::from(o.alpha);
     // Every colour channel shares one weight per texel, so the selector
@@ -644,7 +802,12 @@ pub(super) fn quantize<const C0: usize, const C1: usize>(
     prec: Prec,
     force_p1: bool,
 ) -> Pair {
-    if reps.objective.is_none() {
+    // A common positive multiplier cannot change a p-bit comparison.
+    if prec.pbit == PBit::None
+        || reps
+            .objective
+            .is_none_or(|o| reps.len != 0 && o.unit_weights())
+    {
         return super::quantize::<C0, C1>(t, prec, force_p1);
     }
     let o = reps.objective.unwrap();

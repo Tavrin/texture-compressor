@@ -123,10 +123,7 @@ pub(super) fn select<const C0: usize, const C1: usize>(
     )
 }
 
-// Selector tables: the weights padded to 16 entries, and the midpoint
-// thresholds w[m-1] + w[m] at index m - 1 (m = 1..N-1) with 255 at N - 1.
-// Twice the projection exceeds threshold m exactly when entry m is nearer
-// than entry m - 1, so the nearest entry counts the thresholds exceeded.
+// Padded for the widest palette reads in each ISA.
 #[cfg_attr(
     not(any(
         target_arch = "x86",
@@ -145,44 +142,30 @@ const fn padded<const N: usize>(w: [i32; N]) -> [i32; 16] {
     }
     out
 }
-const fn thresholds<const N: usize>(w: [i32; N]) -> [u8; 16] {
-    let mut out = [0; 16];
-    let mut m = 1;
-    while m < N {
-        out[m - 1] = (w[m - 1] + w[m]) as u8;
-        m += 1;
+// A projection k selects floor((k * (N - 1) + bias) / 64). Each
+// nearest entry j constrains bias to 64j - k(N - 1)..=64j + 63 - k(N - 1).
+// The intersection is a single integer for each BC7 weight table.
+const fn projection_bias(n: usize) -> i32 {
+    if n == 16 {
+        26
+    } else {
+        31
     }
-    out[N - 1] = 255;
-    out
 }
-// The kernels guess g = clamp((k(N-1) + 32) >> 6, 1, N-1) and count only
-// thresholds g and g + 1; this holds when the nearest entry (the `nearest`
-// table the scalar selector reads) is within one of g for every k.
-const fn guess_within_one<const N: usize>(w: [i32; N]) -> bool {
+
+const fn exact_projection<const N: usize>(w: [i32; N]) -> bool {
     let table = nearest(w);
-    let t = thresholds(w);
     let mut k = 0;
     while k <= 64 {
-        let mut g = (k * (N - 1) + 32) >> 6;
-        if g < 1 {
-            g = 1;
-        }
-        if g > N - 1 {
-            g = N - 1;
-        }
-        let near = table[k] as usize;
-        if near + 1 < g || near > g + 1 {
-            return false;
-        }
-        let j = g - 1 + (2 * k > t[g - 1] as usize) as usize + (2 * k > t[g] as usize) as usize;
-        if j != near {
+        let j = (k * (N - 1) + projection_bias(N) as usize) >> 6;
+        if j != table[k] as usize {
             return false;
         }
         k += 1;
     }
     true
 }
-const _: () = assert!(guess_within_one(W2) && guess_within_one(W3) && guess_within_one(W4));
+const _: () = assert!(exact_projection(W2) && exact_projection(W3) && exact_projection(W4));
 #[cfg_attr(
     not(any(
         target_arch = "x86",
@@ -202,23 +185,13 @@ static WEIGHTS: [[i32; 16]; 3] = [padded(W2), padded(W3), padded(W4)];
     )),
     allow(dead_code)
 )]
-static THRESHOLDS: [[u8; 16]; 3] = [thresholds(W2), thresholds(W3), thresholds(W4)];
-#[cfg_attr(
-    not(any(
-        target_arch = "x86",
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        all(target_arch = "wasm32", target_feature = "simd128")
-    )),
-    allow(dead_code)
-)]
-fn level_tables(n: usize) -> (&'static [i32; 16], &'static [u8; 16]) {
+fn level_weights(n: usize) -> &'static [i32; 16] {
     let slot = match n {
         4 => 0,
         8 => 1,
         _ => 2,
     };
-    (&WEIGHTS[slot], &THRESHOLDS[slot])
+    &WEIGHTS[slot]
 }
 // The weights as bytes (each is at most 64), padded to 16 entries.
 const fn weight_bytes<const N: usize>(w: [i32; N]) -> [u8; 16] {
@@ -466,6 +439,48 @@ mod tests {
         }
     }
     #[test]
+    fn opaque_batch_matches_scalar_at_every_projection() {
+        let low = [32, 127, 65, 255];
+        let high = [96, 127, 65, 255];
+        let directions = [[low, high], [high, low], [low, low], [high, high]];
+        let endpoints = core::array::from_fn(|l| directions[l % 4]);
+        // A red ramp with length 64 makes k exact. Include every midpoint,
+        // both sides of the clamped range, and a zero-length direction.
+        for base in [16, 32, 48, 64, 80, 96] {
+            let blocks = core::array::from_fn(|l| {
+                core::array::from_fn(|i| [base + i as u8, 127, 65 + l as u8, 255])
+            });
+            let backend = level();
+            for isa in [
+                backend,
+                if backend == 2 && sse41_detected() {
+                    1
+                } else {
+                    0
+                },
+            ] {
+                if isa == 0 {
+                    continue;
+                }
+                let fits = dispatch!(isa, select_batch, &blocks, &endpoints).unwrap();
+                for l in 0..if isa == 2 { 8 } else { 4 } {
+                    let reps = Reps::distinct(&blocks[l]);
+                    let mut idx = [0; 16];
+                    let error = select_scalar::<0, 3>(
+                        &blocks[l],
+                        &reps,
+                        &endpoints[l],
+                        &L4,
+                        &mut idx,
+                        u32::MAX,
+                    );
+                    assert_eq!((fits[l].err, fits[l].idx), (error, idx));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn kernels_match_scalar_order_and_cutoffs() {
         let selected = level();
         let levels: &[u8] = if selected == 2 && sse41_detected() {
@@ -586,15 +601,22 @@ mod tests {
                         assert_eq!((s.aa, s.ab, s.bb, s.ax, s.bx), (aa, ab, bb, ax, bx));
                     }
                 }
-                for px in &blocks {
+                // Also compare the exhaustive unit-weight specialization
+                // against scalar prefixes, including cutoffs inside a batch.
+                for (i, px) in blocks.iter().chain(&blocks[..1]).enumerate() {
                     let mut reps = objective::Reps::distinct(px);
                     let weights = [0, 1, 2, 4];
-                    let o = objective::Objective {
+                    let mut o = objective::Objective {
                         visible: 0x57a3 ^ (trial as u16).wrapping_mul(0x1111),
                         alpha: (trial % 4) as u8,
                         alpha_weight: weights[trial % 4],
                         colour_weight: weights[(trial / 4) % 3 + 1],
                     };
+                    if i == blocks.len() {
+                        o.visible = u16::MAX;
+                        o.alpha_weight = 1;
+                        o.colour_weight = 1;
+                    }
                     reps.objective = Some(o);
                     for d in pairs(px) {
                         for lv in [&L2, &L3, &L4] {

@@ -304,4 +304,22 @@ fn main() {
         }
         println!();
     }
+    // Compare cutouts, ramps and opaque blocks in the same SIMD batches.
+    // Append to keep the preceding output comparable to earlier releases.
+    for alpha in [
+        AlphaPolicy::IgnoreTransparentColour,
+        AlphaPolicy::PreserveZeroAlpha,
+        AlphaPolicy::PreserveAlphaTest { threshold: 1 },
+        AlphaPolicy::PreserveAlphaTest { threshold: 128 },
+        AlphaPolicy::PreserveAlphaTest { threshold: 255 },
+    ] {
+        for effort in [Effort::Fast, Effort::Balanced, Effort::Quality] {
+            let settings = Settings::new(Format::Bc7, effort).with_alpha(alpha);
+            let image = ImageView::rgba8(&fixture, 64, 64, 256).unwrap();
+            for byte in encode(image, &settings).unwrap() {
+                print!("{byte:02x}");
+            }
+            println!();
+        }
+    }
 }

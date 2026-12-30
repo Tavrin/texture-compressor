@@ -60,27 +60,30 @@ emulated runner; cross-target linting alone does not establish parity there.
 
 Selectors put one representative in each element, 4 or 8 at a time.
 Byte tables hold the texel channels (from the block), the representative
-pixel indices (`Reps::ids`), the palette of each channel and the midpoint
-thresholds; per-element reads are byte shuffles whose index bytes other than
+pixel indices (`Reps::ids`), the palette of each channel and the mode-6
+weights. Per-element reads are byte shuffles whose index bytes other than
 the lowest are 0x80 (read as zero). Palette entries are 0..=255, so the
 saturating packs are exact. Unweighted lanes reproduce the scalar
 projection (i32 dot product, f32 multiply then add, truncation, clamp to
-0..=64) and the scalar `nearest` entry: a guess g within one of it,
-corrected by the two thresholds around g, which a compile-time assertion
-checks for every k and each of the three weight tables. Candidates are
-the same window in ascending order with strict `<`; a candidate past the
-window may read a wrapped table entry, and the window bound masks it
-before it is compared. Weighted lanes scan the full palette in ascending
+0..=64). The integer projection formula matches the scalar `nearest`
+entry at each of the 65 inputs for every weight table, checked at compile
+time. Clamping the two neighbours repeats an edge entry at the boundaries.
+Strict `<` comparisons preserve the first selector on ties. Mode-6 batches
+use the same window and an arithmetic shift to decode descending ramps.
+Factoring the integer endpoint out of the shift leaves rounding unchanged.
+Weighted lanes scan the full palette in ascending
 order with strict `<`, colour channels sharing one weight per texel. Only
 the error accumulation is scalar: representatives in the original order,
 the same count product, cutoff and partial selector prefix. Lanes past
 `len` are computed and discarded.
 
 The selector and polish kernels specialize observation weights at entry.
-Unweighted polish is selected only without an objective and
-without duplicate representatives (`expand == false`); every multiplicity is
-then one. All other cases retain the original weight multiplication. This
-removes multiplications by one without changing bounds, traversal or sums.
+An objective with all texels visible and both weights equal to one still
+uses the exhaustive selector. It can sum squared channel differences directly.
+Polish omits multiplications only for unit weights or no objective, and only
+without duplicate representatives (`expand == false`). Every multiplicity is
+then one. Other cases retain weight multiplication. Bounds, traversal and
+sums are identical.
 The array helpers and feature-checked unsafe dispatch are unchanged.
 
 Palette tables specialize to N=4/8/16 with 16 entries; entries at and

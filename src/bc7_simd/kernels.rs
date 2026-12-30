@@ -1,3 +1,19 @@
+// Shared by the per-block window and the mode-6 batch. Clamping repeats
+// the edge at j=0 or j=N-1. Strict improvements keep the earlier selector,
+// so a duplicate can never displace a winner. See exact_projection.
+macro_rules! projection_window {
+    ($projection:expr, $n:expr) => {{
+        let k = vmin(vmax(to_int($projection), splat(0)), splat(64));
+        let last = splat($n as i32 - 1);
+        let j = shr6(add(mul(k, last), splat(projection_bias($n))));
+        [
+            vmax(sub(j, splat(1)), splat(0)),
+            j,
+            vmin(add(j, splat(1)), last),
+        ]
+    }};
+}
+
 // Expanded inside each ISA module. Arithmetic is slot-wise, with explicit
 // multiply then add and the scalar order for every floating-point sum.
 macro_rules! kernels {
@@ -17,14 +33,25 @@ macro_rules! kernels {
                 (4, None) => select_window::<C0, C1, 4>(px, reps, d, idx, limit),
                 (8, None) => select_window::<C0, C1, 8>(px, reps, d, idx, limit),
                 (_, None) => select_window::<C0, C1, 16>(px, reps, d, idx, limit),
-                (4, Some(o)) => select_full::<C0, C1, 4>(px, reps, d, idx, limit, o),
-                (8, Some(o)) => select_full::<C0, C1, 8>(px, reps, d, idx, limit, o),
-                (_, Some(o)) => select_full::<C0, C1, 16>(px, reps, d, idx, limit, o),
+                // Unit weights still require the exhaustive palette scan,
+                // including its first-on-tie rule. Only omit the weights.
+                (4, Some(o)) if o.unit_weights() => {
+                    select_full::<C0, C1, 4, false>(px, reps, d, idx, limit, o)
+                }
+                (8, Some(o)) if o.unit_weights() => {
+                    select_full::<C0, C1, 8, false>(px, reps, d, idx, limit, o)
+                }
+                (_, Some(o)) if o.unit_weights() => {
+                    select_full::<C0, C1, 16, false>(px, reps, d, idx, limit, o)
+                }
+                (4, Some(o)) => select_full::<C0, C1, 4, true>(px, reps, d, idx, limit, o),
+                (8, Some(o)) => select_full::<C0, C1, 8, true>(px, reps, d, idx, limit, o),
+                (_, Some(o)) => select_full::<C0, C1, 16, true>(px, reps, d, idx, limit, o),
             }
         }
 
         // One element per representative ($n representatives per vector).
-        // Pixels, palette entries and thresholds are byte tables indexed
+        // Pixels and palette entries are byte tables indexed
         // per element; only the ordered error accumulation and its cutoff stay
         // scalar, so partial selector prefixes match the scalar selector.
         #[target_feature(enable = $feature)]
@@ -35,7 +62,7 @@ macro_rules! kernels {
             idx: &mut [u8; 16],
             limit: u32,
         ) -> u32 {
-            let (weights, thresholds) = level_tables(N);
+            let weights = level_weights(N);
             let planes = planes(px);
             let mut palette = [planes[0]; 4];
             let mut dir = [0; 4];
@@ -47,9 +74,7 @@ macro_rules! kernels {
             }
             let scale = fsplat(if len2 == 0 { 0.0 } else { 64.0 / len2 as f32 });
             let ids = bytes(&reps.ids);
-            let thresholds = bytes(thresholds);
             let iota = load(&core::array::from_fn(|l| l as i32));
-            let last = splat(N as i32 - 1);
             let mut err = 0u32;
             let mut base = 0;
             while base < reps.len {
@@ -67,38 +92,18 @@ macro_rules! kernels {
                 for c in C0..C1 {
                     t = add(t, mul(sub(p[c], splat(d[0][c])), splat(dir[c])));
                 }
-                let k = to_int(fadd(fmul(to_float(t), scale), fsplat(0.5)));
-                let k = vmin(vmax(k, splat(0)), splat(64));
-                // Nearest entry: a guess g within one of it (checked at
-                // compile time), corrected by the two midpoint thresholds
-                // around g. Compare masks are -1 where true.
-                let g = vmin(vmax(shr6(add(mul(k, last), splat(32))), splat(1)), last);
-                let twice = add(k, k);
-                let below = sub(g, splat(1));
-                let j = sub(
-                    sub(below, gt(twice, lookup(thresholds, below))),
-                    gt(twice, lookup(thresholds, g)),
-                );
-                let start = vmax(sub(j, splat(1)), splat(0));
-                let end = vmin(add(j, splat(2)), splat(N as i32));
-                let mut best = splat(0);
-                let mut best_index = start;
-                for offset in 0..3 {
-                    // Entries past the window may wrap in the table lookup;
-                    // `end` excludes them before any comparison counts.
-                    let choice = add(start, splat(offset));
+                let projection = fadd(fmul(to_float(t), scale), fsplat(0.5));
+                let mut best = splat(i32::MAX);
+                let mut best_index = splat(0);
+                for choice in projection_window!(projection, N) {
                     let mut e = splat(0);
                     for c in C0..C1 {
                         let diff = sub(p[c], lookup(palette[c], choice));
                         e = add(e, mul(diff, diff));
                     }
-                    if offset == 0 {
-                        best = e;
-                    } else {
-                        let better = and(gt(end, choice), gt(best, e));
-                        best = blend(better, e, best);
-                        best_index = blend(better, choice, best_index);
-                    }
+                    let better = gt(best, e);
+                    best = vmin(best, e);
+                    best_index = blend(better, choice, best_index);
                 }
                 let errors = store(best);
                 let chosen = store(best_index);
@@ -139,7 +144,7 @@ macro_rules! kernels {
         // $n representatives at once. Colour channels share one weight per
         // texel, so Σ w·x² = colour·Σ x² + alpha·x_alpha² exactly.
         #[target_feature(enable = $feature)]
-        fn select_full<const C0: usize, const C1: usize, const N: usize>(
+        fn select_full<const C0: usize, const C1: usize, const N: usize, const WEIGHTED: bool>(
             px: &Block,
             reps: &Reps,
             d: &Pair,
@@ -147,7 +152,7 @@ macro_rules! kernels {
             limit: u32,
             o: objective::Objective,
         ) -> u32 {
-            let (weights, _) = level_tables(N);
+            let weights = level_weights(N);
             let planes = planes(px);
             let mut palette = [[0; 16]; 4];
             for c in C0..C1 {
@@ -186,13 +191,17 @@ macro_rules! kernels {
                     let mut opacity = splat(0);
                     for c in C0..C1 {
                         let diff = sub(p[c], splat(palette[c][j]));
-                        if c == alpha {
+                        if WEIGHTED && c == alpha {
                             opacity = mul(diff, diff);
                         } else {
                             colour = add(colour, mul(diff, diff));
                         }
                     }
-                    let e = add(mul(colour, colour_weight), mul(opacity, alpha_weight));
+                    let e = if WEIGHTED {
+                        add(mul(colour, colour_weight), mul(opacity, alpha_weight))
+                    } else {
+                        colour
+                    };
                     let better = gt(best, e);
                     best = blend(better, e, best);
                     best_index = blend(better, splat(j as i32), best_index);
@@ -260,7 +269,7 @@ macro_rules! kernels {
             lv: &Levels,
             objective: Option<objective::Objective>,
         ) -> bool {
-            if objective.is_some() || reps.expand {
+            if objective.is_some_and(|o| !o.unit_weights()) || reps.expand {
                 polish_inner::<C0, C1, true>(px, reps, f, prec, lv, objective)
             } else {
                 polish_inner::<C0, C1, false>(px, reps, f, prec, lv, objective)
@@ -448,10 +457,10 @@ macro_rules! kernels {
             out
         }
 
-        // Initial mode-6 palette/error evaluation across blocks. Invalid
-        // candidate offsets and inactive image blocks never affect live fits.
+        // Initial mode-6 palette/error evaluation across independent blocks.
+        // Each live vector element accumulates all 16 texel errors before the scatter.
         #[target_feature(enable = $feature)]
-        fn select_batch(blocks: &[Block; 8], endpoints: &[Pair; 8]) -> [Fit; 8] {
+        pub(super) fn select_batch(blocks: &[Block; 8], endpoints: &[Pair; 8]) -> [Fit; 8] {
             let mut out = core::array::from_fn(|l| Fit {
                 err: 0,
                 d: endpoints[l],
@@ -467,6 +476,8 @@ macro_rules! kernels {
             }
             let lengths = store(len2);
             let scale = fload(&lengths.map(|n| if n == 0 { 0.0 } else { 64.0 / n as f32 }));
+            let weights = bytes(&WEIGHT_BYTES[2]);
+            let mut total = splat(0);
             for i in 0..16 {
                 let pixel: [_; 3] = core::array::from_fn(|c| {
                     load(&core::array::from_fn(|l| i32::from(blocks[l][i][c])))
@@ -475,37 +486,31 @@ macro_rules! kernels {
                 for c in 0..3 {
                     t = add(t, mul(sub(pixel[c], d[0][c]), dir[c]));
                 }
-                let projections = fstore(fadd(fmul(to_float(t), scale), fsplat(0.5)));
-                let j = projections.map(|v| usize::from(L4.near[(v as i32).clamp(0, 64) as usize]));
-                let start = j.map(|j| j.saturating_sub(1));
-                let end = j.map(|j| (j + 2).min(16));
-                let mut best = [i32::MAX; $n];
-                let mut index = [0; $n];
-                for offset in 0..3 {
-                    let choices: [usize; $n] =
-                        core::array::from_fn(|l| (start[l] + offset).min(15));
-                    let w = load(&choices.map(|j| W4[j]));
+                let projection = fadd(fmul(to_float(t), scale), fsplat(0.5));
+                let mut best = splat(i32::MAX);
+                let mut index = splat(0);
+                for choice in projection_window!(projection, 16) {
+                    let w = lookup(weights, choice);
                     let mut error = splat(0);
                     for c in 0..3 {
-                        let decoded = shr6(add(
-                            add(mul(sub(splat(64), w), d[0][c]), mul(w, d[1][c])),
-                            splat(32),
-                        ));
+                        // Factor out the exact integer endpoint. shr6 is
+                        // arithmetic, including when the ramp descends.
+                        let decoded = add(d[0][c], shr6(add(mul(w, dir[c]), splat(32))));
                         let diff = sub(pixel[c], decoded);
                         error = add(error, mul(diff, diff));
                     }
-                    let errors = store(error);
-                    for l in 0..$n {
-                        if start[l] + offset < end[l] && errors[l] < best[l] {
-                            best[l] = errors[l];
-                            index[l] = choices[l] as u8;
-                        }
-                    }
+                    index = blend(gt(best, error), choice, index);
+                    best = vmin(best, error);
                 }
+                total = add(total, best);
+                let chosen = store(index);
                 for l in 0..$n {
-                    out[l].err += best[l] as u32;
-                    out[l].idx[i] = index[l];
+                    out[l].idx[i] = chosen[l] as u8;
                 }
+            }
+            let errors = store(total);
+            for l in 0..$n {
+                out[l].err = errors[l] as u32;
             }
             out
         }
