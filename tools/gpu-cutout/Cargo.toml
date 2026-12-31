@@ -1,0 +1,19 @@
+[package]
+name = "cutout-gpu"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[features]
+gpu = ["dep:wgpu", "dep:pollster"]
+[dependencies]
+texture-compressor = { path = "../.." }
+wgpu = { version = "=30.0.2", default-features = false, features = ["std", "vulkan", "wgsl"], optional = true }
+pollster = { version = "=0.4.0", optional = true }
+
+[[bin]]
+name = "sample"
+path = "src/bin/sample.rs"
+required-features = ["gpu"]

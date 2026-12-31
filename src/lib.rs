@@ -181,8 +181,7 @@ impl core::fmt::Display for Error {
         })
     }
 }
-#[cfg(feature = "std")]
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 /// Borrowed strided R8, RG8 or RGBA8 image with validated dimensions and storage.
 #[derive(Clone, Copy, Debug)]
 pub struct ImageView<'a> {
@@ -465,7 +464,9 @@ mod bc4;
 mod bc7;
 mod budget;
 mod coverage;
+mod filtered;
 pub use coverage::AlphaCoverage;
+pub use filtered::{refine_bc7_alpha_contours, refine_bc7_alpha_test};
 
 mod decode;
 pub use decode::{

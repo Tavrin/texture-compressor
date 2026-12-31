@@ -576,7 +576,7 @@ pub(crate) fn insert_zero(bits: u64, at: usize) -> u64 {
     let low = bits & ((1 << at) - 1);
     low | (bits ^ low) << 1
 }
-const fn weights(bits: usize) -> [u16; 16] {
+pub(super) const fn weights(bits: usize) -> [u16; 16] {
     match bits {
         2 => [0, 21, 43, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         3 => [0, 9, 18, 27, 37, 46, 55, 64, 0, 0, 0, 0, 0, 0, 0, 0],

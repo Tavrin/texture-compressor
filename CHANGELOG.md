@@ -1,5 +1,21 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Add a [Vulkan cutout comparison](tools/gpu-cutout/README.md) for BC7,
+  with optional local mip chains, eight sampling cases and paired readback.
+- Optional `refine_bc7_alpha_test` to reduce filtered silhouette errors
+  across BC7 block boundaries while retaining the per-texel cutoff and RGB.
+- `refine_bc7_alpha_contours` estimates disagreement between filtered
+  silhouettes, including edges between fixed grid samples.
+- `bc7_filtered` compares both passes on four sampling grids.
+  Cutout Lab runs the encoder and visualizes the same decision errors offline
+  in WebAssembly. `bc5_normals` measures angular error along a normal mip chain.
+
+- Implement `core::error::Error` even with the `std` feature disabled.
+
 ## [0.2.6]
 
 2026-12-30

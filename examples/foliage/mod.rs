@@ -51,13 +51,16 @@ pub fn base(kind: &str, width: usize, height: usize) -> Vec<u8> {
 // Each box covers whole base texels. Adjacent boxes differ by at most
 // one texel per axis, and the final row and column always contribute.
 pub fn box_filter(base: &[u8], (width, height): (usize, usize), w: usize, h: usize) -> Vec<u8> {
+    // Both dimensions originate in u32 image views. A valid long thin
+    // image can still overflow a 32-bit product before division.
+    let scale = |i: usize, n: usize, d: usize| (i as u64 * n as u64 / d as u64) as usize;
     let mut mip = Vec::new();
     for y in 0..h {
         for x in 0..w {
             let mut sum = [0u64; 4];
             let mut count = 0;
-            for sy in y * height / h..(y + 1) * height / h {
-                for sx in x * width / w..(x + 1) * width / w {
+            for sy in scale(y, height, h)..scale(y + 1, height, h) {
+                for sx in scale(x, width, w)..scale(x + 1, width, w) {
                     for (c, s) in sum.iter_mut().enumerate() {
                         *s += u64::from(base[(sy * width + sx) * 4 + c]);
                     }

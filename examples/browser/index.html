@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cutout Lab · texture-compressor</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f1f3eb;color:#182f2c;font:15px/1.5 system-ui,sans-serif}
+main,header{width:min(1120px,93%);margin:auto}header,.row,.pair,nav,footer{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{padding:21px 0;border-bottom:1px solid #ced7c8}
+.brand{font-size:17px;font-weight:720;letter-spacing:-.4px;display:flex;align-items:center;gap:11px}
+small,.meta{font:12px/1.5 ui-monospace,monospace;color:#4f625b}small{text-transform:uppercase;letter-spacing:1px}
+svg{display:block}h1{font-size:clamp(36px,5vw,56px);line-height:1.04;margin:0 0 10px;letter-spacing:-2.2px;font-weight:650}
+p{margin:0;color:#526663}main{padding:32px 0}button,select{cursor:pointer;border:1px solid #b8c5b7;background:#f9fbf5;padding:10px 14px;font:inherit;color:inherit;border-radius:8px;font-weight:560}
+button:hover,select:hover{border-color:#278566}button:disabled{opacity:.5;cursor:default}
+.primary{background:#17694d;color:white;border:1px solid #17694d;display:flex;align-items:center;gap:9px;white-space:nowrap}
+.primary:hover{background:#0b543d}input{accent-color:#17694d}button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #e5991e}
+nav{flex-wrap:wrap;margin:26px 0 14px}nav label{display:flex;gap:9px;align-items:center;font-size:14px}
+input[type=range]{width:clamp(90px,14vw,200px)}output{min-width:3ch;text-align:right;font:14px monospace}
+.pair{gap:16px;align-items:stretch}article{flex:1;min-width:0;display:flex;flex-direction:column;background:#102625;border-radius:13px;overflow:hidden;padding:15px 19px 13px;color:white}
+article .row{font-size:14px;font-weight:550;letter-spacing:.1px}article .meta{color:#bee9ca}
+canvas{width:100%;height:clamp(210px,28vw,360px);object-fit:contain;display:block;margin:10px auto}
+article footer{border-top:1px solid #36534d;padding-top:10px;color:#bad3cd;font-size:13px}
+b{font-size:24px;color:#fff;letter-spacing:-.6px;font-weight:580;font-variant-numeric:tabular-nums}
+.key{display:flex;align-items:center;flex-wrap:wrap;gap:18px;margin:17px 0 22px;font-size:13px}
+.key span:before{content:"";width:10px;height:10px;border-radius:2px;display:inline-block;margin-right:6px;background:#ff745c}
+.key span+span:before{background:#3dd3ed}#status{margin-left:auto}
+.summary{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;padding:18px 0;border-block:1px solid #ced7c8}
+.summary div{color:#526663;font-size:13px}strong{font-size:25px;display:block;color:#19352b;font-weight:650;letter-spacing:-.7px;font-variant-numeric:tabular-nums}
+.end{margin-top:19px;gap:26px;font-size:13px}#save{white-space:nowrap}
+@media(max-width:750px){.summary{grid-template-columns:repeat(2,1fr)}.pair{flex-direction:column}.row.hero,.end{flex-direction:column;align-items:flex-start}header small{display:none}nav{justify-content:flex-start}.meta{font-size:11px}canvas{height:240px}#status{margin-left:0}main{padding:23px 0}}
+</style></head>
+<body><header><div class="brand"><svg aria-hidden="true" width="31" height="31" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#17694d"/><path d="M7 25V15L17 5v10ZM16 26V16L26 6v10Z" fill="#d0ed94"/></svg>texture-compressor</div><small>WebAssembly · runs locally</small></header>
+<main>
+<div class="row hero"><div><h1>Cutout Lab</h1><p>Compare a BC7 alpha mask before and after refining its filtered edges.</p></div>
+<button class="primary" id="open"><svg aria-hidden="true" width="17" height="17" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M9 13V2M4 7l5-5 5 5M2 12v4h14v-4"/></svg>Open image</button>
+<input type="file" id="file" accept="image/png,image/webp,image/jpeg" hidden></div>
+<nav aria-label="Compression and display">
+<label>Image <select id="sample"><option value="fronds">Fronds</option><option value="grass">Grass</option></select></label>
+<label>Preset <select id="preset"><option value="0">Fast</option><option value="1">Balanced</option><option value="2" selected>Quality</option></select></label>
+<label>Cutoff <input type="range" min="1" max="255" value="128" id="cut"><output id="value" for="cut">128</output></label>
+<label>Refine <select id="refine"><option value="contours">Contour</option><option value="grids">Grid</option></select></label>
+<label>Grid <select id="grid"><option value="4">4 × 4</option><option value="8">8 × 8</option><option value="5">5 × 5 check</option><option value="7">7 × 7 check</option></select></label>
+<label><input id="errors" type="checkbox" checked>Highlight errors</label>
+</nav>
+<div class="pair">
+<article><div class="row">Original encode<span class="meta">BC7</span></div>
+<canvas id="before" aria-label="Decoded image before refinement"></canvas>
+<footer>Filtered cutoff errors <b id="a">…</b></footer></article>
+<article><div class="row">Refined edges<span class="meta">BC7 + alpha pass</span></div>
+<canvas id="after" aria-label="Decoded image after refinement"></canvas>
+<footer>Filtered cutoff errors <b id="b">…</b></footer></article>
+</div>
+<div class="key"><span>Lost coverage</span><span>Added coverage</span><p class="meta" role="status" id="status">Loading the encoder…</p></div>
+<div class="summary">
+<div><span id="change-label">Fewer errors</span><strong id="delta">–</strong></div><div>Blocks changed<strong id="changed">–</strong></div><div>Texel cutoff errors<strong id="exact">–</strong></div><div>Compressed size<strong id="size">–</strong></div>
+</div>
+<footer class="end"><p>Both encodes preserve the cutoff on individual texels. Counts compare bilinear samples against the source, excluding wrap seams. The 5 × 5 and 7 × 7 grids are independent checks. Images fit within 512 × 512 pixels. Downloads contain one raw mip.</p>
+<button id="save" disabled>Save BC7 blocks ↓</button></footer>
+</main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const workerURL=URL.createObjectURL(new Blob([__WORKER__],{type:"text/javascript"}));
+const worker=new Worker(workerURL);
+let data, active, id=0, timer, custom;
+function sample(kind){
+  const c=document.createElement("canvas"),g=c.getContext("2d",{willReadFrequently:true});
+  const w=c.width=169,h=c.height=121;
+  function stem(x,y,angle,length,width,color){
+    g.save();g.translate(x,y);g.rotate(angle);g.scale(length,width);
+    g.beginPath();g.moveTo(0,0);g.bezierCurveTo(.29,-.58,.82,-.7,1,-.38);
+    g.bezierCurveTo(.76,.11,.4,.46,0,0);g.fillStyle=color;g.fill();g.restore();
+  }
+  if(kind==="grass"){
+    for(let i=0;i<82;i++){
+      const x=3+(i*61)%165,y=110-(i%7)*4;
+      stem(x,y,-1.59+.42*Math.cos(i*1.72),24+60*(.5+.5*Math.sin(i*3.23)),2+i%4,
+        "hsl("+(64+i%30)+" 61% "+(32+(i*7)%41)+"%)");
+    }
+  }else{
+    function fern(x,y,angle,len,hue){
+      g.save();g.translate(x,y);g.rotate(angle);g.scale(len,len);
+      g.strokeStyle="#afd469";g.lineWidth=.014;g.beginPath();g.moveTo(0,0);g.quadraticCurveTo(.43,.025,1,-.09);g.stroke();
+      for(let j=0;j<20;j++){
+        const t=.1+.044*j,base=t*.05-t*t*.14;
+        for(const sign of [-1,1]){
+          const leaf=.21*Math.pow(Math.sin(Math.PI*t),.75)+.022;
+          const color="hsl("+(hue+sign*5+5*Math.sin(j))+" 59% "+(41+t*29+sign*3)+"%)";
+          stem(t,base,sign*(1.22-.49*t)-.18*t,leaf,.044-.019*t,color);
+        }
+      }
+      g.restore();
+    }
+    fern(73,116,-2.36,95,119); fern(86,117,-.78,106,82); fern(77,114,-1.36,112,92);
+  }
+  return {rgba:g.getImageData(0,0,w,h).data,w,h};
+}
+const format=x=>x.toLocaleString("en-US");
+function render(canvas,img){
+  const {w,h,rgba,cut}=data,n=Number($("grid").value),show=$("errors").checked;
+  const cw=canvas.width=Math.max(1,w-1)*n,ch=canvas.height=Math.max(1,h-1)*n;
+  const ctx=canvas.getContext("2d"),target=ctx.createImageData(cw,ch);
+  let lost=0,extra=0;
+  const limit=(2*cut-1)*2*n*n;
+  for(let y=0;y<ch;y++){
+    const v=(y%n)*2+1;
+    for(let x=0;x<cw;x++){
+      const u=(x%n)*2+1,i=4*(Math.floor(x/n)+Math.floor(y/n)*w);
+      const ix=w>1?4:0,iy=h>1?4*w:0;
+      const weighted=(d,channel)=>{
+         const j=i+channel;
+         return (d[j]*(2*n-u)+d[j+ix]*u)*(2*n-v)+(d[j+iy]*(2*n-u)+d[j+iy+ix]*u)*v;
+      };
+      const a=weighted(rgba,3)>=limit,b=weighted(img,3)>=limit;
+      lost+=Number(a&&!b);extra+=Number(!a&&b);
+      if(!b && !(show&&a))continue;
+      const at=(y*cw+x)*4;
+      if(show&&a!==b){
+        target.data[at]=a?255:61;target.data[at+1]=a?116:211;target.data[at+2]=a?92:237;
+      }else{
+        for(let c=0;c<3;c++)target.data[at+c]=weighted(img,c)/(4*n*n);
+      }
+      target.data[at+3]=255;
+    }
+  }
+  ctx.putImageData(target,0,0);
+  return lost+extra;
+}
+function draw(){
+  if(!active)return;
+  const a=render($("before"),active.before),b=render($("after"),active.after);
+  $("a").textContent=format(a);$("b").textContent=format(b);
+  $("change-label").textContent=a>=b?"Fewer errors":"More errors";
+  $("delta").textContent=format(Math.abs(a-b));
+  $("changed").textContent=format(active.changes);
+  $("size").textContent=(active.bytes.length/1024).toFixed(2)+" KiB";
+  let flips=0;
+  for(let i=3;i<data.rgba.length;i+=4)flips+=Number((data.rgba[i]>=data.cut)!==(active.after[i]>=data.cut));
+  $("exact").textContent=format(flips);
+  const samples=Math.max(1,data.w-1)*Math.max(1,data.h-1)*Number($("grid").value)**2;
+  $("status").textContent=data.w+" × "+data.h+" · "+format(samples)+" samples";
+  $("save").disabled=false;
+  document.body.dataset.state="ready";
+}
+function fail(s){active=null;$("status").textContent=s;document.body.dataset.state="error";$("save").disabled=true;}
+worker.onerror=e=>fail(e.message||"Unable to start the local worker.");
+worker.onmessage=({data:r})=>{
+  if(r.id!==id)return;
+  if(r.error){fail(r.error);return;}
+  active=r;draw();
+};
+function start(){
+  clearTimeout(timer);
+  id++;active=null;
+  document.body.dataset.state="loading";
+  $("status").textContent="Encoding in Rust…";$("save").disabled=true;
+  const cut=Number($("cut").value);
+  $("value").textContent=cut;
+  const src=$("sample").value==="custom"?custom:sample($("sample").value);
+  data={...src,cut,contours:$("refine").value==="contours",effort:Number($("preset").value),id};
+  timer=setTimeout(()=>worker.postMessage(data),100);
+}
+$("open").onclick=()=>$("file").click();
+$("file").onchange=async e=>{
+  const file=e.target.files[0];if(!file)return;
+  e.target.value="";
+  const token=++id;
+  clearTimeout(timer);
+  active=null;$("save").disabled=true;
+  document.body.dataset.state="reading";
+  $("status").textContent="Reading the image…";
+  let img;
+  try{
+    img=await createImageBitmap(file);
+    if(token!==id)return;
+    const scale=Math.min(1,512/Math.max(img.width,img.height));
+    const w=Math.max(1,Math.round(img.width*scale)),h=Math.max(1,Math.round(img.height*scale));
+    const canvas=document.createElement("canvas");canvas.width=w;canvas.height=h;
+    const g=canvas.getContext("2d");g.drawImage(img,0,0,w,h);
+    custom={rgba:g.getImageData(0,0,w,h).data,w,h};
+    if(!$("sample").querySelector('[value=custom]'))$("sample").add(new Option("Your image","custom"));
+    $("sample").value="custom";start();
+  } catch {
+    if(token===id)fail("Cannot open this image. Try PNG, WebP or JPEG.");
+  } finally { if(img)img.close(); }
+};
+$("cut").oninput=$("sample").onchange=$("preset").onchange=$("refine").onchange=start;
+$("grid").onchange=$("errors").onchange=draw;
+$("save").onclick=()=>{
+  if(!active)return;
+  const url=URL.createObjectURL(new Blob([active.bytes],{type:"application/octet-stream"}));
+  const a=document.createElement("a");a.href=url;a.download="cutout-"+data.w+"x"+data.h+".bc7";a.click();
+  setTimeout(()=>URL.revokeObjectURL(url),2000);
+};
+start();
+</script>
+</body></html>

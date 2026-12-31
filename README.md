@@ -17,6 +17,7 @@ into pixels. Start with `Effort::Balanced` and choose a format for each map.
 | [Encode byte images with Rayon](#cargo-features) | `encode_parallel` or `encode_into_parallel` | `parallel` |
 | [Keep zero alpha exact in UI cutouts](#exact-transparent-texels-in-bc7) | `Format::Bc7` with `AlphaPolicy::PreserveZeroAlpha` | Default |
 | [Apply a fixed alpha cutoff to foliage mips](#alpha-tested-bc7-mip-chains) | `AlphaCoverage` and BC7 `AlphaPolicy::PreserveAlphaTest` | Default |
+| [Refine filtered alpha across blocks](#refining-bilinear-edges) | `refine_bc7_alpha_test`, `refine_bc7_alpha_contours` and [Cutout Lab](examples/browser/README.md) | Development checkout |
 | [Export a cutout as DDS](#export-a-cutout-as-dds) | `bc7_dds` example with `encode_into` | Default |
 
 ## Install
@@ -249,6 +250,53 @@ Run `cargo run --release --example bc7_mips` for two generated cutouts,
 including a sparse grass texture. It independently decodes every level
 from 97×65 through 1×1 and reports both passing counts and changed decisions.
 
+### Refining bilinear edges
+
+The development checkout adds an optional image-wide pass after encoding
+a mip with `PreserveAlphaTest`. It inspects the neighboring blocks when
+choosing alpha endpoints. Ordinary encoding is unchanged.
+
+```rust
+use texture_compressor::{encode, refine_bc7_alpha_test, AlphaPolicy, Effort, Format, ImageView};
+use texture_compressor::Settings;
+
+# let pixels = [255; 32 * 32 * 4];
+let image = ImageView::rgba8(&pixels, 32, 32, 32 * 4)?;
+let config = Settings::new(Format::Bc7, Effort::Quality)
+    .with_alpha(AlphaPolicy::PreserveAlphaTest { threshold: 128 });
+let mut blocks = encode(image, &config)?;
+let changed = refine_bc7_alpha_test(image, 128, &mut blocks)?;
+# Ok::<(), texture_compressor::Error>(())
+```
+
+Each change reduces the number of incorrect cutoff decisions on at least
+one of two grids (4×4 and 8×8 sample centers per bilinear cell) and
+increases neither count. It keeps decoded RGB, zero source alpha and
+each texel's cutoff decision. Peak and total squared alpha error per
+block cannot increase. The pass uses fixed stack space. It runs in row
+order after either serial or parallel encoding.
+
+For a moving camera, try `refine_bc7_alpha_contours(image, 128, &mut blocks)`
+as an alternative. It estimates the area where the filtered cutouts
+disagree. It integrates passing intervals along 16 horizontal and 16
+vertical lines in each cell. It can correct edges even when both grids
+already agree. Every accepted change lowers that estimate while preserving
+both grid counts or improving them. The same per-block and texel checks
+apply. This additional search can take longer. Both passes are optional.
+
+The pass uses a byte cutoff of `threshold - 0.5`. It samples full
+cells within the mip, including block boundaries. Wrap seams, other
+sample positions, actual GPU precision and fractional mip levels can
+give different results. [Run the Vulkan comparison](tools/gpu-cutout/README.md)
+to check your own mip chains alongside two generated masks. It counts
+both corrected and newly introduced errors across eight sampling cases.
+
+Run `cargo run --release --example bc7_filtered`, or append
+`-- image.rgba width height` for a packed, straight-alpha RGBA8 file.
+The output compares both passes on the fitted grids and independent 5×5 and 7×7 grids. For visual inspection, build
+[Cutout Lab](examples/browser/README.md) from the source repository and
+open the resulting HTML locally.
+
 ### Export a cutout as DDS
 
 Run the example from the crate directory. The first command creates a 96×64
@@ -294,6 +342,13 @@ let blocks = encode(image, &Settings::new(Format::Bc5, Effort::Balanced))?;
 assert_eq!(blocks.len(), 16);
 # Ok::<(), texture_compressor::Error>(())
 ```
+
+Run `cargo run --release --example bc5_normals` to compare peak byte
+error and mean and worst angular error for both fits at each mip. Pass
+`-- normals.rg width height` to use your own tightly packed linear RG8
+image with positive Z. The example reconstructs normals before filtering,
+renormalizes the mip averages, encodes the resulting XY values and measures
+the directions reconstructed from decoded BC5.
 
 ### Bound BC4/BC5 peak byte error
 
