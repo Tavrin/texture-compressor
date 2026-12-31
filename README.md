@@ -17,17 +17,18 @@ into pixels. Start with `Effort::Balanced` and choose a format for each map.
 | [Encode byte images with Rayon](#cargo-features) | `encode_parallel` or `encode_into_parallel` | `parallel` |
 | [Keep zero alpha exact in UI cutouts](#exact-transparent-texels-in-bc7) | `Format::Bc7` with `AlphaPolicy::PreserveZeroAlpha` | Default |
 | [Apply a fixed alpha cutoff to foliage mips](#alpha-tested-bc7-mip-chains) | `AlphaCoverage` and BC7 `AlphaPolicy::PreserveAlphaTest` | Default |
-| [Refine filtered alpha across blocks](#refining-bilinear-edges) | `refine_bc7_alpha_test`, `refine_bc7_alpha_contours` and [Cutout Lab](examples/browser/README.md) | Development checkout |
+| [Refine filtered alpha across blocks](#refining-bilinear-edges) | `refine_bc7_alpha_test`, `refine_bc7_alpha_contours` and [Cutout Lab](https://github.com/Tavrin/texture-compressor/blob/v0.2.7/examples/browser/README.md) | Default |
 | [Export a cutout as DDS](#export-a-cutout-as-dds) | `bc7_dds` example with `encode_into` | Default |
 
 ## Install
 
 Use Rust 1.98 or later. `PreserveZeroAlpha`, `PreserveAlphaTest` and
-`AlphaCoverage` require version 0.2.5 or later.
+`AlphaCoverage` require version 0.2.5 or later. Image decoding is available
+from 0.2.6 and BC7 bilinear refinement from 0.2.7.
 
 ```toml
 [dependencies]
-texture-compressor = "0.2.6"
+texture-compressor = "0.2.7"
 ```
 
 To try this checkout from a neighbouring project, use
@@ -252,9 +253,9 @@ from 97×65 through 1×1 and reports both passing counts and changed decisions.
 
 ### Refining bilinear edges
 
-The development checkout adds an optional image-wide pass after encoding
-a mip with `PreserveAlphaTest`. It inspects the neighboring blocks when
-choosing alpha endpoints. Ordinary encoding is unchanged.
+After encoding a mip with `PreserveAlphaTest`, optionally run one of two
+image-wide passes. Both inspect neighboring blocks when choosing alpha
+endpoints. Ordinary encoding is unchanged.
 
 ```rust
 use texture_compressor::{encode, refine_bc7_alpha_test, AlphaPolicy, Effort, Format, ImageView};
@@ -269,7 +270,7 @@ let changed = refine_bc7_alpha_test(image, 128, &mut blocks)?;
 # Ok::<(), texture_compressor::Error>(())
 ```
 
-Each change reduces the number of incorrect cutoff decisions on at least
+With `refine_bc7_alpha_test`, each change reduces incorrect cutoff decisions on at least
 one of two grids (4×4 and 8×8 sample centers per bilinear cell) and
 increases neither count. It keeps decoded RGB, zero source alpha and
 each texel's cutoff decision. Peak and total squared alpha error per
@@ -284,17 +285,17 @@ already agree. Every accepted change lowers that estimate while preserving
 both grid counts or improving them. The same per-block and texel checks
 apply. This additional search can take longer. Both passes are optional.
 
-The pass uses a byte cutoff of `threshold - 0.5`. It samples full
+Both passes use a byte cutoff of `threshold - 0.5`. They sample full
 cells within the mip, including block boundaries. Wrap seams, other
 sample positions, actual GPU precision and fractional mip levels can
-give different results. [Run the Vulkan comparison](tools/gpu-cutout/README.md)
+give different results. [Run the Vulkan comparison](https://github.com/Tavrin/texture-compressor/blob/v0.2.7/tools/gpu-cutout/README.md)
 to check your own mip chains alongside two generated masks. It counts
 both corrected and newly introduced errors across eight sampling cases.
 
 Run `cargo run --release --example bc7_filtered`, or append
 `-- image.rgba width height` for a packed, straight-alpha RGBA8 file.
 The output compares both passes on the fitted grids and independent 5×5 and 7×7 grids. For visual inspection, build
-[Cutout Lab](examples/browser/README.md) from the source repository and
+[Cutout Lab](https://github.com/Tavrin/texture-compressor/blob/v0.2.7/examples/browser/README.md) from the source repository and
 open the resulting HTML locally.
 
 ### Export a cutout as DDS

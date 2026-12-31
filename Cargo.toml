@@ -1,6 +1,6 @@
 [package]
 name = "texture-compressor"
-version = "0.2.6"
+version = "0.2.7"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Compress and decompress BC1 to BC7 textures, deterministically, for native and WebAssembly"

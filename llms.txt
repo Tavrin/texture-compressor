@@ -2,14 +2,14 @@
 
 > Rust encoders and decoders for raw BC blocks. Read image files, generate mips and read or write containers in the calling application.
 
-For this version, add `texture-compressor = "0.2.6"` to Cargo.toml and import `texture_compressor`. Rust 1.98 or newer. Defaults enable `std` and `simd`. For scalar `no_std` with `alloc`, disable default features. Check [published API docs](https://docs.rs/texture-compressor/) for your selected version.
+For this version, add `texture-compressor = "0.2.7"` to Cargo.toml and import `texture_compressor`. Rust 1.98 or newer. Defaults enable `std` and `simd`. For scalar `no_std` with `alloc`, disable default features. Check [published API docs](https://docs.rs/texture-compressor/) for your selected version.
 
-## Development checkout
+## New in 0.2.7
 
-- [Refine bilinear cutouts](README.md#refining-bilinear-edges) with `refine_bc7_alpha_test(image, threshold, &mut blocks)` after BC7 `PreserveAlphaTest`. Choose `refine_bc7_alpha_contours` for subcell edge fitting. Call one pass per mip. Run `cargo run --release --example bc7_filtered` for a comparison on two fitted grids and an independent 5×5 grid. [Build Cutout Lab](examples/browser/README.md) from the repository for a local WebAssembly comparison. [Compare cutoff decisions on a GPU](tools/gpu-cutout/README.md) using the standalone Vulkan tool and your own mip chains.
+- [Refine bilinear cutouts](README.md#refining-bilinear-edges) with `refine_bc7_alpha_test(image, threshold, &mut blocks)` after BC7 `PreserveAlphaTest`. Choose `refine_bc7_alpha_contours` for subcell edge fitting. Call one pass per mip. Run `cargo run --release --example bc7_filtered` for a comparison on two fitted grids and independent 5×5 and 7×7 grids. [Build Cutout Lab](https://github.com/Tavrin/texture-compressor/blob/v0.2.7/examples/browser/README.md) from the repository for a local WebAssembly comparison. [Compare cutoff decisions on a GPU](https://github.com/Tavrin/texture-compressor/blob/v0.2.7/tools/gpu-cutout/README.md) using the standalone Vulkan tool and your own mip chains.
 - [Measure angular error after BC5 encoding](examples/bc5_normals.rs) with `cargo run --release --example bc5_normals`. The example uses packed linear RG8 XY normals and reconstructs positive Z.
 
-## New in 0.2.6
+## Decoding since 0.2.6
 
 - [Decode blocks to pixels](README.md#decode-blocks-to-pixels) with `decode(&blocks, format, width, height)` or `decode_into(.., &mut out, stride)`. `format` is a `Format` or a `DecodeFormat`, which adds BC2, signed BC4 and BC5, and BC1 without alpha. BC4 gives one byte per texel, BC5 two, the others RGBA8.
 - [Decode BC6H](src/decode.rs) with `decode_hdr` or `decode_hdr_into` to three `u16` half floats per texel. Strides count samples.
@@ -24,7 +24,7 @@ For this version, add `texture-compressor = "0.2.6"` to Cargo.toml and import `t
 - [Encode HDR](src/hdr.rs) with `HdrImageView` and `encode_hdr` or `encode_hdr_into`. Strides count samples. Use `decode_bc6h` to inspect a block.
 - [Compare output across backends](examples/identity.rs) with `cargo run --release --example identity`. [BC6H identity](examples/bc6h_identity.rs) uses an external HDR corpus.
 
-## BC7 cutouts in 0.2.5
+## BC7 cutouts since 0.2.5
 
 - [Compare cutout policies](examples/bc7_cutout.rs) with `cargo run --release --example bc7_cutout`. `AlphaPolicy::PreserveZeroAlpha` keeps zeros exact. `AlphaPolicy::PreserveAlphaTest { threshold }` also preserves each decoded texel's `alpha >= threshold` decision.
 - [Adjust mip coverage](src/coverage.rs) with `AlphaCoverage::from_base`, `adjust_mip` on each independently filtered RGBA8 level and `policy()` for encoding. [Run the fern and grass example](examples/bc7_mips.rs) with `cargo run --release --example bc7_mips`. The guarantees apply before texture filtering. Quality refines alpha at cutoff crossings within a block. Check filtered silhouettes separately.
